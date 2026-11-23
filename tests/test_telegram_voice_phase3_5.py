@@ -556,7 +556,10 @@ def test_bidirectional_audio_streaming_and_metrics(
             gemini_mock.metrics["outbound_chunks_received"] += 1
 
         # Allow outbound audio worker to process and send via NTgCalls adapter
-        await asyncio.sleep(0.1)
+        for _ in range(25):
+            if mock_adapter.send_audio_frame.call_count >= 3:
+                break
+            await asyncio.sleep(0.02)
         assert mock_adapter.send_audio_frame.call_count >= 3
         mock_adapter.send_audio_frame.assert_called_with(MASTER_ID, b"\x00" * TG_FRAME_BYTES)
 

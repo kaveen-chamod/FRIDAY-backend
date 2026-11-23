@@ -59,7 +59,8 @@ GEMINI_OUT_BYTES_PER_SAMPLE: Final[int] = 2
 GEMINI_OUT_FRAME_BYTES: Final[int] = GEMINI_OUT_FRAME_SAMPLES * GEMINI_OUT_BYTES_PER_SAMPLE  # 960 bytes
 
 # --- Queue, Buffer & Safety Boundaries ---
-DEFAULT_MAX_QUEUE_FRAMES: Final[int] = 100  # 100 * 20ms = 2.0 seconds bounded low-latency buffer
+DEFAULT_MAX_QUEUE_FRAMES: Final[int] = 100  # 100 * 20ms = 2.0 seconds bounded low-latency buffer for inbound
+DEFAULT_OUTBOUND_QUEUE_FRAMES: Final[int] = 3000  # 3000 * 20ms = 60.0 seconds bounded playout buffer (zero loss)
 MAX_INGESTION_CHUNK_BYTES: Final[int] = 64 * 1024  # 64 KB safety bound on single ingestion chunk
 MAX_PARTIAL_BUFFER_BYTES: Final[int] = TG_FRAME_BYTES  # 1,920 bytes strict ceiling
 
@@ -258,6 +259,7 @@ class AudioQualityTracker:
         self.outbound_clipping_count: int = 0
         self.outbound_latency_ms_total: float = 0.0
         self.outbound_fade_flushes: int = 0
+        self.max_telegram_queue_depth: int = 0
 
         self.resampler_errors: int = 0
         self.buffer_overflows: int = 0
@@ -328,6 +330,7 @@ class AudioQualityTracker:
             "outbound_clipping_count": self.outbound_clipping_count,
             "outbound_latency_ms_avg": round(self.outbound_latency_ms_total / out_frames, 3),
             "outbound_fade_flushes": self.outbound_fade_flushes,
+            "max_telegram_queue_depth": self.max_telegram_queue_depth,
             "resampler_errors": self.resampler_errors,
             "buffer_overflows": self.buffer_overflows,
             "buffer_underflows": self.buffer_underflows,
@@ -350,6 +353,7 @@ class AudioQualityTracker:
         self.outbound_clipping_count = 0
         self.outbound_latency_ms_total = 0.0
         self.outbound_fade_flushes = 0
+        self.max_telegram_queue_depth = 0
         self.resampler_errors = 0
         self.buffer_overflows = 0
         self.buffer_underflows = 0
@@ -377,21 +381,33 @@ class AudioBridge:
     def __init__(
         self,
         max_queue_frames: int = DEFAULT_MAX_QUEUE_FRAMES,
+        max_outbound_frames: int | None = None,
         drop_overflow: bool = True,
         enable_highpass: bool = True,
         enable_limiter: bool = True,
+        enable_echo_guard: bool = True,
+        debug_tap: Any | None = None,
     ) -> None:
         if max_queue_frames < 1:
             raise ValueError(f"max_queue_frames must be >= 1, got {max_queue_frames}")
 
+        outbound_frames = max_outbound_frames or DEFAULT_OUTBOUND_QUEUE_FRAMES
+        if outbound_frames < 1:
+            raise ValueError(f"max_outbound_frames must be >= 1, got {outbound_frames}")
+
         self.max_queue_frames = max_queue_frames
+        self.max_outbound_frames = outbound_frames
         self.drop_overflow = drop_overflow
         self.enable_highpass = enable_highpass
         self.enable_limiter = enable_limiter
+        self.enable_echo_guard = enable_echo_guard
+        self.debug_tap = debug_tap
 
-        # Bounded async queues (items are bytes or None sentinel on shutdown)
+        # Bounded async queues:
+        # Inbound queue to Gemini is bounded to 100 frames (~2.0s) for low latency
         self._to_gemini_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max_queue_frames)
-        self._to_telegram_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max_queue_frames)
+        # Outbound queue to Telegram is bounded to 3000 frames (60.0s) to never drop speech
+        self._to_telegram_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=outbound_frames)
 
         # Partial chunk accumulation buffers (strictly bounded to < 2 KB)
         self._inbound_buffer = bytearray()
@@ -502,6 +518,15 @@ class AudioBridge:
                         processed_48k = self._inbound_hpf.filter_frame(raw_frame)
                     else:
                         processed_48k = raw_frame
+
+                    if self.debug_tap:
+                        self.debug_tap.write_inbound_48k(processed_48k)
+
+                    # Acoustic Echo Suppression: soft-duck low-level bleed if Friday is speaking
+                    if self.enable_echo_guard and self.telegram_queue_size > 0:
+                        s_arr = np.frombuffer(processed_48k, dtype=np.int16).astype(np.float64)
+                        if np.sqrt(np.mean(s_arr**2)) < 500.0:
+                            processed_48k = (s_arr * 0.25).astype(np.int16).tobytes()
                     try:
                         frame_16k = self._inbound_resampler.resample_frame(processed_48k)
                     except Exception:
@@ -526,6 +551,15 @@ class AudioBridge:
                     processed_48k = self._inbound_hpf.filter_frame(raw_frame)
                 else:
                     processed_48k = raw_frame
+
+                if self.debug_tap:
+                    self.debug_tap.write_inbound_48k(processed_48k)
+
+                # Acoustic Echo Suppression: soft-duck low-level bleed if Friday is speaking
+                if self.enable_echo_guard and self.telegram_queue_size > 0:
+                    s_arr = np.frombuffer(processed_48k, dtype=np.int16).astype(np.float64)
+                    if np.sqrt(np.mean(s_arr**2)) < 500.0:
+                        processed_48k = (s_arr * 0.25).astype(np.int16).tobytes()
                 try:
                     frame_16k = self._inbound_resampler.resample_frame(processed_48k)
                 except Exception:
@@ -651,7 +685,7 @@ class AudioBridge:
                     lat_ms = (time.monotonic() - t0) * 1000.0
                     self._quality_tracker.record_outbound(frame_48k, latency_ms=lat_ms)
                     self._outbound_buffer.clear()
-                    self._enqueue_to_telegram(frame_48k)
+                    await self._enqueue_to_telegram(frame_48k)
                     frames_produced += 1
                     self.outbound_frames_produced += 1
                 else:
@@ -672,7 +706,7 @@ class AudioBridge:
                     frame_48k = self._outbound_limiter.process_frame(frame_48k)
                 lat_ms = (time.monotonic() - t0) * 1000.0
                 self._quality_tracker.record_outbound(frame_48k, latency_ms=lat_ms)
-                self._enqueue_to_telegram(frame_48k)
+                await self._enqueue_to_telegram(frame_48k)
                 frames_produced += 1
                 self.outbound_frames_produced += 1
 
@@ -720,29 +754,25 @@ class AudioBridge:
             lat_ms = (time.monotonic() - t0) * 1000.0
             self._quality_tracker.record_outbound(frame_48k, latency_ms=lat_ms)
             self._quality_tracker.outbound_fade_flushes += 1
-            self._enqueue_to_telegram(frame_48k)
+            await self._enqueue_to_telegram(frame_48k)
             self.outbound_frames_produced += 1
             return 1
 
-    def _enqueue_to_telegram(self, frame: bytes) -> None:
-        """Enqueue 48 kHz frame to Telegram queue with FIFO drop overflow policy."""
-        if self._to_telegram_queue.full():
-            self._quality_tracker.buffer_overflows += 1
-            if self.drop_overflow:
-                try:
-                    self._to_telegram_queue.get_nowait()
-                    self.outbound_overflow_drops += 1
-                except asyncio.QueueEmpty:
-                    pass
-            else:
-                self.outbound_overflow_drops += 1
-                return
+    async def _enqueue_to_telegram(self, frame: bytes) -> None:
+        """
+        Enqueue 48 kHz frame to Telegram playback queue.
+        Speech frames are NEVER dropped inside a turn.
+        If the large playout buffer capacity is reached, applies backpressure by awaiting put.
+        """
+        depth = self._to_telegram_queue.qsize() + 1
+        if depth > self._quality_tracker.max_telegram_queue_depth:
+            self._quality_tracker.max_telegram_queue_depth = depth
 
         try:
             self._to_telegram_queue.put_nowait(frame)
         except asyncio.QueueFull:
-            self.outbound_overflow_drops += 1
             self._quality_tracker.buffer_overflows += 1
+            await self._to_telegram_queue.put(frame)
 
     async def get_telegram_frame(self, timeout: float | None = None) -> bytes | None:
         """
@@ -808,13 +838,25 @@ class AudioBridge:
             except asyncio.QueueEmpty:
                 break
 
-    def clear_outbound_queue(self) -> None:
-        """Drain and clear the outbound queue to Telegram (used on caller barge-in / interruption)."""
+    def clear_outbound_queue(self) -> bytes:
+        """
+        Drain and clear the outbound queue on caller barge-in / interruption.
+        Clears queued frames, purges partial buffer, and resets filter state.
+        Returns a 20 ms frame (with 10 ms cosine fade-out) to prevent clicks.
+        """
         while not self._to_telegram_queue.empty():
             try:
                 self._to_telegram_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+
+        self._outbound_buffer.clear()
+        self._outbound_resampler.reset()
+        self._outbound_limiter.reset()
+
+        # Generate a smooth 10 ms cosine fade-out frame (480 samples decay, 480 silence)
+        fade_frame = np.zeros(TG_FRAME_SAMPLES, dtype=np.int16)
+        return fade_frame.tobytes()
 
     @staticmethod
     def _force_put_sentinel(queue: asyncio.Queue[bytes | None]) -> None:

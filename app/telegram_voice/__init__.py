@@ -8,6 +8,7 @@ from app.telegram_voice.guest_registry import GuestRegistry
 from app.telegram_voice.ntgcalls_adapter import NTgCallsAdapter
 from app.telegram_voice.call_manager import CallManager, CallSession
 from app.telegram_voice.gemini_session import GeminiLiveSession
+from app.telegram_voice.debug_tap import DebugAudioTap
 from app.telegram_voice.audio_bridge import (
     AudioBridge,
     TG_SAMPLE_RATE,
@@ -28,6 +29,7 @@ __all__ = [
     "CallManager",
     "CallSession",
     "GeminiLiveSession",
+    "DebugAudioTap",
     "AudioBridge",
     "TG_SAMPLE_RATE",
     "TG_FRAME_BYTES",

@@ -46,6 +46,14 @@ class TelegramVoiceSettings:
     is_configured: bool
     allow_guest_calls: bool = False
     voice_name: str = "Aoede"
+    debug_audio_dir: str = ""
+    playout_max_buffer_s: float = 60.0
+    prefill_ms: float = 120.0
+    start_sensitivity: str = "LOW"
+    end_sensitivity: str = "LOW"
+    prefix_padding_ms: int = 150
+    silence_duration_ms: int = 600
+    enable_echo_guard: bool = True
     watchdog_enabled: bool = True
     watchdog_interval_sec: float = 30.0
     watchdog_max_reconnect_attempts: int = 5
@@ -81,6 +89,23 @@ def get_telegram_voice_settings() -> TelegramVoiceSettings:
     raw_voice_name = os.environ.get("FRIDAY_TG_VOICE_NAME", "Aoede").strip()
     voice_name = raw_voice_name or "Aoede"
 
+    debug_audio_dir = os.environ.get("FRIDAY_TG_VOICE_DEBUG_AUDIO_DIR", "").strip()
+    playout_max_buffer_s = _env_float("FRIDAY_TG_VOICE_PLAYOUT_MAX_BUFFER_S", 60.0, 5.0, 300.0)
+    prefill_ms = _env_float("FRIDAY_TG_VOICE_PREFILL_MS", 120.0, 0.0, 500.0)
+
+    start_sensitivity = os.environ.get("FRIDAY_TG_VOICE_START_SENSITIVITY", "LOW").strip().upper()
+    if start_sensitivity not in ("LOW", "HIGH"):
+        start_sensitivity = "LOW"
+
+    end_sensitivity = os.environ.get("FRIDAY_TG_VOICE_END_SENSITIVITY", "LOW").strip().upper()
+    if end_sensitivity not in ("LOW", "HIGH"):
+        end_sensitivity = "LOW"
+
+    prefix_padding_ms = _env_int("FRIDAY_TG_VOICE_PREFIX_PADDING_MS", 150, 0, 1000)
+    silence_duration_ms = _env_int("FRIDAY_TG_VOICE_SILENCE_DURATION_MS", 600, 100, 3000)
+    raw_echo_guard = os.environ.get("FRIDAY_TG_VOICE_ENABLE_ECHO_GUARD", "true").strip().lower()
+    enable_echo_guard = raw_echo_guard in ("1", "true", "yes")
+
     watchdog_enabled = os.environ.get("FRIDAY_TG_VOICE_WATCHDOG_ENABLED", "true").strip().lower() in ("1", "true", "yes")
     watchdog_interval = _env_float("FRIDAY_TG_VOICE_WATCHDOG_INTERVAL", 30.0, 2.0, 300.0)
     watchdog_max_attempts = _env_int("FRIDAY_TG_VOICE_WATCHDOG_MAX_ATTEMPTS", 5, 1, 20)
@@ -104,6 +129,14 @@ def get_telegram_voice_settings() -> TelegramVoiceSettings:
         is_configured=is_configured,
         allow_guest_calls=allow_guest_calls,
         voice_name=voice_name,
+        debug_audio_dir=debug_audio_dir,
+        playout_max_buffer_s=playout_max_buffer_s,
+        prefill_ms=prefill_ms,
+        start_sensitivity=start_sensitivity,
+        end_sensitivity=end_sensitivity,
+        prefix_padding_ms=prefix_padding_ms,
+        silence_duration_ms=silence_duration_ms,
+        enable_echo_guard=enable_echo_guard,
         watchdog_enabled=watchdog_enabled,
         watchdog_interval_sec=watchdog_interval,
         watchdog_max_reconnect_attempts=watchdog_max_attempts,

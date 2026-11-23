@@ -88,6 +88,8 @@ class GeminiLiveSession:
         model: str | None = None,
         voice_name: str | None = None,
         settings: TelegramVoiceSettings | None = None,
+        debug_tap: Any | None = None,
+        call_session: Any | None = None,
         on_error: Callable[[Exception], Any] | None = None,
         on_close: Callable[[], Any] | None = None,
     ) -> None:
@@ -102,6 +104,8 @@ class GeminiLiveSession:
             or getattr(self.settings, "voice_name", None)
             or os.environ.get("FRIDAY_TG_VOICE_NAME", "Aoede")
         ).strip() or "Aoede"
+        self.debug_tap = debug_tap
+        self.call_session = call_session
         self.on_error = on_error
         self.on_close = on_close
 
@@ -139,6 +143,14 @@ class GeminiLiveSession:
         self._inter_chunk_intervals_ms: list[float] = []
         self._chunk_sizes: list[int] = []
 
+        # Turn & Interruption Telemetry
+        self.is_in_turn: bool = False
+        self.current_turn_start_time: float = 0.0
+        self.current_turn_audio_bytes: int = 0
+        self.turn_telemetry: list[dict[str, Any]] = []
+        self.interruption_events: list[dict[str, Any]] = []
+        self.false_interrupt_suspects: int = 0
+
     @property
     def is_active(self) -> bool:
         return self._is_active and self._session is not None
@@ -173,6 +185,9 @@ class GeminiLiveSession:
             },
             "turns_completed": self.turns_completed,
             "interruption_count": self.interruption_count,
+            "false_interrupt_suspects": self.false_interrupt_suspects,
+            "per_turn_telemetry": self.turn_telemetry,
+            "interruption_events": self.interruption_events,
             "tool_calls_executed": self.tool_calls_executed,
             "errors_count": self.errors_count,
             "last_error": self.last_error,
@@ -212,6 +227,26 @@ class GeminiLiveSession:
 
             tools = [types.Tool(function_declarations=tool_declarations)] if tool_declarations else []
 
+            start_sens = (
+                types.StartSensitivity.START_SENSITIVITY_LOW
+                if getattr(self.settings, "start_sensitivity", "LOW").upper() == "LOW"
+                else types.StartSensitivity.START_SENSITIVITY_HIGH
+            )
+            end_sens = (
+                types.EndSensitivity.END_SENSITIVITY_LOW
+                if getattr(self.settings, "end_sensitivity", "LOW").upper() == "LOW"
+                else types.EndSensitivity.END_SENSITIVITY_HIGH
+            )
+            realtime_input_config = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=start_sens,
+                    end_of_speech_sensitivity=end_sens,
+                    prefix_padding_ms=getattr(self.settings, "prefix_padding_ms", 150),
+                    silence_duration_ms=getattr(self.settings, "silence_duration_ms", 600),
+                ),
+                activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            )
+
             config = types.LiveConnectConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
@@ -225,6 +260,7 @@ class GeminiLiveSession:
                     language_codes=["si-LK", "en-US"],
                 ),
                 output_audio_transcription=types.AudioTranscriptionConfig(),
+                realtime_input_config=realtime_input_config,
                 system_instruction=system_prompt,
                 tools=tools,
             )
@@ -426,11 +462,33 @@ class GeminiLiveSession:
         # 1. Handle Server Content (Audio & Interruption)
         content = getattr(live_response, "server_content", None)
         if content is not None:
-            # Handle caller barge-in interruption: immediately drain queued speech
+            # Handle caller barge-in interruption: immediately drain queued speech and fade out cleanly
             if getattr(content, "interrupted", False):
                 self.audio_bridge.clear_outbound_queue()
                 self.interruption_count += 1
-                _LOG.debug("User barge-in detected for call %s; flushed outbound audio queue.", self.call_id)
+                inbound_rms = 0.0
+                if hasattr(self.audio_bridge, "get_quality_diagnostics"):
+                    inbound_rms = float(self.audio_bridge.get_quality_diagnostics().get("inbound_rms_avg", 0.0))
+                is_false_suspect = (inbound_rms < 300.0)
+                if is_false_suspect:
+                    self.false_interrupt_suspects += 1
+                self.interruption_events.append({
+                    "timestamp": time.time(),
+                    "turn": self.turns_completed,
+                    "inbound_rms": inbound_rms,
+                    "false_suspect": is_false_suspect,
+                })
+                self.is_in_turn = False
+                if self.call_session is not None:
+                    self.call_session.is_in_turn = False
+                    if hasattr(self.call_session, "turn_complete_event"):
+                        self.call_session.turn_complete_event.set()
+                _LOG.debug(
+                    "User barge-in detected for call %s (inbound_rms=%.1f, false_suspect=%s); flushed outbound queue.",
+                    self.call_id,
+                    inbound_rms,
+                    is_false_suspect,
+                )
 
             model_turn = getattr(content, "model_turn", None)
             parts = getattr(model_turn, "parts", None) or []
@@ -449,6 +507,19 @@ class GeminiLiveSession:
                         self._last_chunk_time = now_mono
                         self._chunk_sizes.append(len(raw_bytes))
 
+                        if not self.is_in_turn:
+                            self.is_in_turn = True
+                            self.current_turn_start_time = now_mono
+                            self.current_turn_audio_bytes = 0
+                            if self.call_session is not None:
+                                self.call_session.is_in_turn = True
+                                if hasattr(self.call_session, "turn_complete_event"):
+                                    self.call_session.turn_complete_event.clear()
+
+                        self.current_turn_audio_bytes += len(raw_bytes)
+                        if self.debug_tap is not None and hasattr(self.debug_tap, "write_gemini_24k"):
+                            self.debug_tap.write_gemini_24k(raw_bytes)
+
                         # Push 24 kHz audio into AudioBridge (resamples to 48 kHz for Telegram)
                         await self.audio_bridge.push_gemini_audio(raw_bytes)
                         self.outbound_bytes_received += len(raw_bytes)
@@ -456,11 +527,36 @@ class GeminiLiveSession:
 
             if getattr(content, "turn_complete", False):
                 await self.audio_bridge.flush_outbound()
+                now_mono = time.monotonic()
+                turn_wall_s = max(0.001, now_mono - self.current_turn_start_time) if self.current_turn_start_time > 0 else 0.0
+                turn_audio_s = self.current_turn_audio_bytes / 48000.0  # 24k 16-bit mono = 48,000 bytes/sec
+                burst_factor = turn_audio_s / turn_wall_s if turn_wall_s > 0 else 0.0
+                max_queue_depth = 0
+                if hasattr(self.audio_bridge, "get_quality_diagnostics"):
+                    max_queue_depth = self.audio_bridge.get_quality_diagnostics().get("max_telegram_queue_depth", 0)
+
+                self.turn_telemetry.append({
+                    "turn": self.turns_completed + 1,
+                    "audio_seconds": round(turn_audio_s, 2),
+                    "wall_seconds": round(turn_wall_s, 2),
+                    "burst_factor": round(burst_factor, 2),
+                    "max_queue_depth": max_queue_depth,
+                })
                 self.turns_completed += 1
+                self.is_in_turn = False
+                if self.call_session is not None:
+                    self.call_session.is_in_turn = False
+                    if hasattr(self.call_session, "turn_complete_event"):
+                        self.call_session.turn_complete_event.set()
+
                 _LOG.info(
-                    "Gemini Live turn %d completed for call %s (outbound_chunks=%d, outbound_bytes=%d)",
+                    "Gemini Live turn %d completed for call %s: audio=%.2fs, wall=%.2fs, burst=%.2fx, max_queue=%d (total outbound_chunks=%d, bytes=%d)",
                     self.turns_completed,
                     self.call_id,
+                    turn_audio_s,
+                    turn_wall_s,
+                    burst_factor,
+                    max_queue_depth,
                     self.outbound_chunks_received,
                     self.outbound_bytes_received,
                 )

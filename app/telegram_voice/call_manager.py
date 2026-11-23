@@ -50,6 +50,7 @@ from telethon.tl.types import (
 
 from app.telegram_voice.audio_bridge import AudioBridge
 from app.telegram_voice.config import TelegramVoiceSettings, get_telegram_voice_settings
+from app.telegram_voice.debug_tap import DebugAudioTap
 from app.telegram_voice.gemini_session import GeminiLiveSession
 from app.telegram_voice.guest_registry import GuestRegistry
 from app.telegram_voice.ntgcalls_adapter import NTgCallsAdapter
@@ -112,16 +113,40 @@ class CallSession:
     tg_outbound_frames: int = 0
     tg_outbound_bytes: int = 0
 
+    # Synchronization & Turn State
+    turn_complete_event: asyncio.Event = field(default_factory=asyncio.Event)
+    is_in_turn: bool = False
+    debug_tap: Any | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
+
+    # Event Loop Health Telemetry
+    event_loop_lag_samples: int = 0
+    event_loop_lag_sum: float = 0.0
+    event_loop_lag_max: float = 0.0
+    event_loop_lag_cur: float = 0.0
+
     # Boundary C Pacing & Submission Telemetry
     pacing_intervals_count: int = 0
     pacing_interval_ms_sum: float = 0.0
     pacing_interval_ms_min: float = 0.0
     pacing_interval_ms_max: float = 0.0
     pacing_jitter_dev_sum: float = 0.0
+    pacing_deviations_ms: list[float] = field(default_factory=list)
+    pacing_intervals_ms: list[float] = field(default_factory=list)
     pacing_burst_count: int = 0
     pacing_starvation_events: int = 0
     pacing_starvation_ms_total: float = 0.0
+    pacing_silence_frames_injected: int = 0
+    pacing_longest_gap_ms: float = 0.0
     pacing_send_errors: int = 0
+
+    def record_event_loop_lag(self, lag_ms: float) -> None:
+        """Record an event loop lag sample."""
+        self.event_loop_lag_samples += 1
+        self.event_loop_lag_sum += lag_ms
+        self.event_loop_lag_cur = lag_ms
+        if lag_ms > self.event_loop_lag_max:
+            self.event_loop_lag_max = lag_ms
 
     def record_pacing_interval(self, interval_ms: float, is_cushion: bool = False) -> None:
         """Record inter-frame pacing interval and detect timing anomalies."""
@@ -133,9 +158,14 @@ class CallSession:
             self.pacing_interval_ms_min = interval_ms
         if interval_ms > self.pacing_interval_ms_max:
             self.pacing_interval_ms_max = interval_ms
-        self.pacing_jitter_dev_sum += abs(interval_ms - 20.0)
-        # Non-cushion interval below 15 ms indicates an abnormal burst
-        if interval_ms < 15.0:
+        dev = abs(interval_ms - 20.0)
+        self.pacing_jitter_dev_sum += dev
+        self.pacing_deviations_ms.append(dev)
+        self.pacing_intervals_ms.append(interval_ms)
+        if interval_ms > self.pacing_longest_gap_ms:
+            self.pacing_longest_gap_ms = interval_ms
+        # Non-cushion interval below 14.5 ms indicates an abnormal burst (nominal interval is 20 ms)
+        if interval_ms < 14.5:
             self.pacing_burst_count += 1
 
     def get_audio_diagnostics(self) -> dict[str, Any]:
@@ -164,8 +194,14 @@ class CallSession:
             diag["quality_metrics"] = bridge.get_quality_diagnostics()
 
         if self.pacing_intervals_count > 0:
+            import numpy as np
+
             avg_interval = self.pacing_interval_ms_sum / self.pacing_intervals_count
             avg_jitter = self.pacing_jitter_dev_sum / self.pacing_intervals_count
+            p50_jitter = float(np.percentile(self.pacing_deviations_ms, 50)) if self.pacing_deviations_ms else 0.0
+            p95_jitter = float(np.percentile(self.pacing_deviations_ms, 95)) if self.pacing_deviations_ms else 0.0
+            p99_jitter = float(np.percentile(self.pacing_deviations_ms, 99)) if self.pacing_deviations_ms else 0.0
+            avg_lag = (self.event_loop_lag_sum / self.event_loop_lag_samples) if self.event_loop_lag_samples > 0 else 0.0
             diag["boundary_c_pacing"] = {
                 "frames_sent": self.tg_outbound_frames,
                 "intervals_count": self.pacing_intervals_count,
@@ -173,10 +209,17 @@ class CallSession:
                 "interval_ms_min": round(self.pacing_interval_ms_min, 2),
                 "interval_ms_max": round(self.pacing_interval_ms_max, 2),
                 "jitter_ms_avg": round(avg_jitter, 2),
+                "pacing_jitter_p50": round(p50_jitter, 2),
+                "pacing_jitter_p95": round(p95_jitter, 2),
+                "pacing_jitter_p99": round(p99_jitter, 2),
                 "burst_count": self.pacing_burst_count,
                 "starvation_events": self.pacing_starvation_events,
                 "starvation_ms_total": round(self.pacing_starvation_ms_total, 2),
+                "silence_frames_injected": self.pacing_silence_frames_injected,
+                "longest_gap_ms": round(self.pacing_longest_gap_ms, 2),
                 "send_errors": self.pacing_send_errors,
+                "event_loop_lag_avg_ms": round(avg_lag, 2),
+                "event_loop_lag_max_ms": round(self.event_loop_lag_max, 2),
             }
 
         return diag
@@ -552,12 +595,21 @@ class CallManager:
                         direction = "INCOMING_MASTER" if role == "MASTER" else "INCOMING_GUEST"
                         gen = self._session_generations.get(user_id, 0) + 1
                         self._session_generations[user_id] = gen
+                        debug_tap = DebugAudioTap(call_id, self.settings.debug_audio_dir)
+                        outbound_frames = int(self.settings.playout_max_buffer_s * 50)
+                        bridge = AudioBridge(
+                            max_queue_frames=100,
+                            max_outbound_frames=outbound_frames,
+                            enable_echo_guard=self.settings.enable_echo_guard,
+                            debug_tap=debug_tap,
+                        )
                         session = CallSession(
                             call_id=call_id,
                             numeric_user_id=user_id,
                             direction=direction,
                             role=role,
-                            audio_bridge=AudioBridge(max_queue_frames=100),
+                            audio_bridge=bridge,
+                            debug_tap=debug_tap,
                             telethon_call_id=call.id,
                             telethon_access_hash=call.access_hash,
                             state="RINGING",
@@ -636,6 +688,8 @@ class CallManager:
                 audio_bridge=session.audio_bridge,
                 agent=self.agent,
                 settings=self.settings,
+                debug_tap=session.debug_tap,
+                call_session=session,
                 on_error=lambda exc: self._on_gemini_error(user_id, exc),
                 on_close=lambda: self._on_gemini_close(user_id),
             )
@@ -666,6 +720,9 @@ class CallManager:
             )
             session.diagnostic_task = asyncio.create_task(
                 self._monitor_call_diagnostics(session)
+            )
+            session.heartbeat_task = asyncio.create_task(
+                self._run_event_loop_heartbeat(session)
             )
         except Exception as exc:
             _LOG.error("Failed to send acceptCall for user_id=%d: %s", user_id, exc)
@@ -860,15 +917,28 @@ class CallManager:
     # Outbound Audio Worker & Timeout Monitor
     # -------------------------------------------------------------------------
 
+    async def _run_event_loop_heartbeat(self, session: CallSession) -> None:
+        """Measure event loop scheduling lag at 10 ms interval."""
+        try:
+            expected = time.monotonic()
+            while session.state in ("RINGING", "CONNECTING", "ACTIVE"):
+                await asyncio.sleep(0.010)
+                now = time.monotonic()
+                lag_ms = max(0.0, (now - expected - 0.010) * 1000.0)
+                session.record_event_loop_lag(lag_ms)
+                expected = now
+        except asyncio.CancelledError:
+            pass
+
     async def _run_outbound_audio_worker(self, session: CallSession) -> None:
         """
         Continuously read 48 kHz frames from the session's AudioBridge and send to NTgCalls.
-        Terminates cleanly when the bridge closes or task is cancelled.
-        Uses 1 ms multimedia timer period on Windows and a 3-frame priming cushion to eliminate
-        WebRTC jitter buffer starvation, frame stuttering, and robotic timbral distortion.
+        Paces frames at strict 20 ms wallclock intervals with configurable jitter buffer prefill,
+        absolute deadline clock, and continuous timeline silence injection during mid-turn underruns.
         """
         user_id = session.numeric_user_id
         bridge = session.audio_bridge
+        debug_tap = getattr(session, "debug_tap", None)
 
         _LOG.info("Outbound audio worker started for session %s (user_id=%d)", session.call_id, user_id)
 
@@ -881,52 +951,63 @@ class CallManager:
             except Exception:
                 pass
 
-        start_time = time.monotonic()
-        frames_sent = 0
+        prefill_ms = getattr(self.settings, "prefill_ms", 120.0)
+        prefill_frames = max(1, int(prefill_ms / 20.0)) if prefill_ms > 0 else 1
+        TG_SILENCE_FRAME = b"\x00" * 1920
+
         next_send_time = 0.0
-        cushion_frames = 2  # 40 ms priming cushion to prevent WebRTC initial jitter buffer starvation
-        cushion_count = 0
         last_submit_time = 0.0
 
         try:
             while session.state in ("RINGING", "CONNECTING", "ACTIVE"):
-                frame_48k = await bridge.get_telegram_frame()
-                if frame_48k is None:
-                    # Bridge was closed
-                    break
+                # Check queue availability
+                if bridge.telegram_queue_size == 0:
+                    if session.is_in_turn:
+                        # Mid-turn underflow: inject silence frame to preserve WebRTC timeline
+                        frame_48k = TG_SILENCE_FRAME
+                        session.pacing_silence_frames_injected += 1
+                    else:
+                        # Outside turn / idle: await next frame
+                        frame_48k = await bridge.get_telegram_frame()
+                        if frame_48k is None:
+                            break
+                        # Starting a new burst/turn: await prefill if more frames are pending
+                        if prefill_frames > 1 and bridge.telegram_queue_size < prefill_frames and not session.turn_complete_event.is_set():
+                            t_wait_start = time.monotonic()
+                            max_wait = min(0.150, (prefill_frames - bridge.telegram_queue_size) * 0.020)
+                            while bridge.telegram_queue_size < prefill_frames and not session.turn_complete_event.is_set():
+                                if time.monotonic() - t_wait_start >= max_wait:
+                                    break
+                                await asyncio.sleep(0.005)
+                else:
+                    frame_48k = await bridge.get_telegram_frame()
+                    if frame_48k is None:
+                        break
 
                 now = time.monotonic()
 
-                # Detect queue underrun or conversational pause:
-                # If the wait for this frame caused us to fall behind scheduled send time by more than 5 ms,
-                # re-anchor the timeline to current time and re-prime cushion.
-                # Under NO circumstances should overdue frames burst out at 0 ms delay!
-                if next_send_time > 0.0 and now > next_send_time + 0.005:
-                    starvation_duration = (now - next_send_time) * 1000.0
-                    session.pacing_starvation_events += 1
-                    session.pacing_starvation_ms_total += starvation_duration
-                    next_send_time = now
-                    cushion_count = 0
+                # Schedule pacing
+                if next_send_time == 0.0 or now > next_send_time + 0.050:
+                    if next_send_time > 0.0 and now > next_send_time + 0.005:
+                        starvation_duration = (now - next_send_time) * 1000.0
+                        session.pacing_starvation_events += 1
+                        session.pacing_starvation_ms_total += starvation_duration
+                    next_send_time = now + 0.020
                     last_submit_time = 0.0
-
-                is_cushion = (cushion_count < cushion_frames)
-                if is_cushion:
-                    cushion_count += 1
-                    if cushion_count == cushion_frames:
-                        next_send_time = now + 0.020
-                    else:
-                        next_send_time = now
                 else:
                     delay = next_send_time - now
                     if delay > 0.001:
                         await asyncio.sleep(delay)
-                    next_send_time += 0.020
 
                 t_submit = time.monotonic()
                 if last_submit_time > 0.0:
                     interval_ms = (t_submit - last_submit_time) * 1000.0
-                    session.record_pacing_interval(interval_ms, is_cushion=is_cushion)
+                    session.record_pacing_interval(interval_ms, is_cushion=False)
                 last_submit_time = t_submit
+                next_send_time = t_submit + 0.020
+
+                if debug_tap is not None and hasattr(debug_tap, "write_pacer_out_48k"):
+                    debug_tap.write_pacer_out_48k(frame_48k)
 
                 res = self.adapter.send_audio_frame(user_id, frame_48k)
                 if asyncio.iscoroutine(res) or asyncio.isfuture(res):
@@ -945,7 +1026,6 @@ class CallManager:
                     session.tg_outbound_bytes += len(frame_48k)
                 else:
                     session.pacing_send_errors += 1
-                frames_sent += 1
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -1189,12 +1269,21 @@ class CallManager:
             call_id = f"call_{uuid.uuid4().hex[:12]}"
             gen = self._session_generations.get(target_user_id, 0) + 1
             self._session_generations[target_user_id] = gen
+            debug_tap = DebugAudioTap(call_id, self.settings.debug_audio_dir)
+            outbound_frames = int(self.settings.playout_max_buffer_s * 50)
+            bridge = AudioBridge(
+                max_queue_frames=100,
+                max_outbound_frames=outbound_frames,
+                enable_echo_guard=self.settings.enable_echo_guard,
+                debug_tap=debug_tap,
+            )
             session = CallSession(
                 call_id=call_id,
                 numeric_user_id=target_user_id,
                 direction="OUTBOUND_MASTER",
                 role="MASTER",
-                audio_bridge=AudioBridge(max_queue_frames=100),
+                audio_bridge=bridge,
+                debug_tap=debug_tap,
                 state="RINGING",
                 generation=gen,
             )
@@ -1258,6 +1347,8 @@ class CallManager:
                     audio_bridge=session.audio_bridge,
                     agent=self.agent,
                     settings=self.settings,
+                    debug_tap=session.debug_tap,
+                    call_session=session,
                     on_error=lambda exc: self._on_gemini_error(target_user_id, exc),
                     on_close=lambda: self._on_gemini_close(target_user_id),
                 )
@@ -1306,6 +1397,9 @@ class CallManager:
             )
             session.diagnostic_task = asyncio.create_task(
                 self._monitor_call_diagnostics(session)
+            )
+            session.heartbeat_task = asyncio.create_task(
+                self._run_event_loop_heartbeat(session)
             )
 
             return session
@@ -1612,23 +1706,25 @@ class CallManager:
                     _LOG.debug("Hangup already pending for call_id=%s (user_id=%d)", session.call_id, user_id)
                     return True
 
+                queue_frames = getattr(session.audio_bridge, "telegram_queue_size", 0)
+                effective_drain_timeout = max(drain_timeout, queue_frames * 0.020 + 2.0)
                 session.hangup_pending = True
                 session.hangup_reason = reason
                 _LOG.info(
                     "Graceful hangup scheduled for call_id=%s (user_id=%d, drain_timeout=%.1fs)",
                     session.call_id,
                     user_id,
-                    drain_timeout,
+                    effective_drain_timeout,
                 )
 
                 async def _drain_and_terminate():
                     try:
                         t0 = time.monotonic()
                         while session.audio_bridge.telegram_queue_size > 0:
-                            if time.monotonic() - t0 > drain_timeout:
+                            if time.monotonic() - t0 > effective_drain_timeout:
                                 _LOG.info(
                                     "Goodbye drain timeout (%.1fs) reached for user_id=%d; terminating call.",
-                                    drain_timeout,
+                                    effective_drain_timeout,
                                     user_id,
                                 )
                                 break
@@ -1744,6 +1840,8 @@ class CallManager:
                 session.diagnostic_task.cancel()
             if session.hangup_task and session.hangup_task is not current and not session.hangup_task.done():
                 session.hangup_task.cancel()
+            if session.heartbeat_task and session.heartbeat_task is not current and not session.heartbeat_task.done():
+                session.heartbeat_task.cancel()
 
             # Log final audio diagnostic summary
             diag = session.get_audio_diagnostics()
@@ -1783,6 +1881,12 @@ class CallManager:
                 await session.audio_bridge.close()
             except Exception as exc:
                 _LOG.debug("Error closing AudioBridge: %s", exc)
+
+            if session.debug_tap is not None and hasattr(session.debug_tap, "close"):
+                try:
+                    session.debug_tap.close()
+                except Exception as exc:
+                    _LOG.debug("Error closing debug tap: %s", exc)
 
             # 4. Stop NTgCalls native session (bounded stop and calls() verification)
             stop_ok = False
