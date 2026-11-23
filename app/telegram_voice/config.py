@@ -1,0 +1,112 @@
+"""
+Configuration and resource limits for F.R.I.D.A.Y. Telegram MTProto Voice Calling.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+_LOG = logging.getLogger("friday.telegram_voice.config")
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_CONFIG_DIR = _PROJECT_ROOT / "config"
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(os.environ.get(name, default))
+        return max(lo, min(val, hi))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        val = float(os.environ.get(name, default))
+        return max(lo, min(val, hi))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True)
+class TelegramVoiceSettings:
+    api_id: int | None
+    api_hash: str
+    phone_number: str
+    session_string: str
+    session_file_path: Path
+    max_call_seconds: int
+    max_concurrent_calls: int
+    max_calls_per_user_hour: int
+    max_calls_per_day: int
+    is_configured: bool
+    allow_guest_calls: bool = False
+    voice_name: str = "Aoede"
+    watchdog_enabled: bool = True
+    watchdog_interval_sec: float = 30.0
+    watchdog_max_reconnect_attempts: int = 5
+    watchdog_backoff_base_sec: float = 5.0
+    watchdog_backoff_max_sec: float = 60.0
+
+
+def get_telegram_voice_settings() -> TelegramVoiceSettings:
+    """Load, validate, and return the Telegram Voice calling settings."""
+    raw_api_id = os.environ.get("FRIDAY_TELEGRAM_USER_API_ID", "").strip()
+    api_id: int | None = None
+    if raw_api_id and re.fullmatch(r"[1-9]\d*", raw_api_id):
+        api_id = int(raw_api_id)
+
+    api_hash = os.environ.get("FRIDAY_TELEGRAM_USER_API_HASH", "").strip()
+    phone_number = os.environ.get("FRIDAY_TELEGRAM_USER_PHONE", "").strip()
+    session_string = os.environ.get("FRIDAY_TELEGRAM_USER_SESSION_STRING", "").strip()
+
+    custom_dir = os.environ.get("FRIDAY_CONFIG_DIR", "").strip()
+    config_dir = Path(custom_dir).expanduser().resolve() if custom_dir else _CONFIG_DIR.resolve()
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    session_name = os.environ.get("FRIDAY_TELEGRAM_USER_SESSION_NAME", "friday_user_voice").strip()
+    session_file = config_dir / f"{session_name}.session"
+
+    max_seconds = _env_int("FRIDAY_TG_VOICE_MAX_CALL_SECONDS", 300, 30, 900)
+    max_concurrent = _env_int("FRIDAY_TG_VOICE_MAX_CONCURRENT", 1, 1, 5)
+    max_user_hour = _env_int("FRIDAY_TG_VOICE_MAX_CALLS_PER_USER_HOUR", 3, 1, 50)
+    max_day = _env_int("FRIDAY_TG_VOICE_MAX_CALLS_PER_DAY", 30, 1, 500)
+    raw_allow_guest = os.environ.get("FRIDAY_TG_VOICE_ALLOW_GUEST_CALLS", "false").strip().lower()
+    allow_guest_calls = raw_allow_guest in ("1", "true", "yes")
+
+    raw_voice_name = os.environ.get("FRIDAY_TG_VOICE_NAME", "Aoede").strip()
+    voice_name = raw_voice_name or "Aoede"
+
+    watchdog_enabled = os.environ.get("FRIDAY_TG_VOICE_WATCHDOG_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+    watchdog_interval = _env_float("FRIDAY_TG_VOICE_WATCHDOG_INTERVAL", 30.0, 2.0, 300.0)
+    watchdog_max_attempts = _env_int("FRIDAY_TG_VOICE_WATCHDOG_MAX_ATTEMPTS", 5, 1, 20)
+    watchdog_base_sec = _env_float("FRIDAY_TG_VOICE_WATCHDOG_BASE_SEC", 5.0, 0.5, 60.0)
+    watchdog_max_sec = _env_float("FRIDAY_TG_VOICE_WATCHDOG_MAX_SEC", 60.0, 1.0, 300.0)
+
+    # A voice userbot is considered configured if api_id and api_hash exist
+    # AND either a session_string is supplied or credentials exist to log in.
+    is_configured = bool(api_id and api_hash and (session_string or session_file.exists() or phone_number))
+
+    return TelegramVoiceSettings(
+        api_id=api_id,
+        api_hash=api_hash,
+        phone_number=phone_number,
+        session_string=session_string,
+        session_file_path=session_file,
+        max_call_seconds=max_seconds,
+        max_concurrent_calls=max_concurrent,
+        max_calls_per_user_hour=max_user_hour,
+        max_calls_per_day=max_day,
+        is_configured=is_configured,
+        allow_guest_calls=allow_guest_calls,
+        voice_name=voice_name,
+        watchdog_enabled=watchdog_enabled,
+        watchdog_interval_sec=watchdog_interval,
+        watchdog_max_reconnect_attempts=watchdog_max_attempts,
+        watchdog_backoff_base_sec=watchdog_base_sec,
+        watchdog_backoff_max_sec=watchdog_max_sec,
+    )
