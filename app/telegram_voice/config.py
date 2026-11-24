@@ -53,7 +53,9 @@ class TelegramVoiceSettings:
     end_sensitivity: str = "LOW"
     prefix_padding_ms: int = 150
     silence_duration_ms: int = 600
-    enable_echo_guard: bool = True
+    enable_echo_guard: bool = False
+    language_policy: str = "sinhala_first"
+    out_lpf_hz: int = 7500
     watchdog_enabled: bool = True
     watchdog_interval_sec: float = 30.0
     watchdog_max_reconnect_attempts: int = 5
@@ -103,8 +105,13 @@ def get_telegram_voice_settings() -> TelegramVoiceSettings:
 
     prefix_padding_ms = _env_int("FRIDAY_TG_VOICE_PREFIX_PADDING_MS", 150, 0, 1000)
     silence_duration_ms = _env_int("FRIDAY_TG_VOICE_SILENCE_DURATION_MS", 600, 100, 3000)
-    raw_echo_guard = os.environ.get("FRIDAY_TG_VOICE_ENABLE_ECHO_GUARD", "true").strip().lower()
+    raw_echo_guard = os.environ.get("FRIDAY_TG_VOICE_ENABLE_ECHO_GUARD", "false").strip().lower()
     enable_echo_guard = raw_echo_guard in ("1", "true", "yes")
+
+    raw_lang_policy = os.environ.get("FRIDAY_TG_VOICE_LANGUAGE_POLICY", "sinhala_first").strip().lower()
+    language_policy = raw_lang_policy if raw_lang_policy in ("sinhala_first", "english", "auto") else "sinhala_first"
+
+    out_lpf_hz = _env_int("FRIDAY_TG_VOICE_OUT_LPF_HZ", 7500, 0, 24000)
 
     watchdog_enabled = os.environ.get("FRIDAY_TG_VOICE_WATCHDOG_ENABLED", "true").strip().lower() in ("1", "true", "yes")
     watchdog_interval = _env_float("FRIDAY_TG_VOICE_WATCHDOG_INTERVAL", 30.0, 2.0, 300.0)
@@ -137,6 +144,8 @@ def get_telegram_voice_settings() -> TelegramVoiceSettings:
         prefix_padding_ms=prefix_padding_ms,
         silence_duration_ms=silence_duration_ms,
         enable_echo_guard=enable_echo_guard,
+        language_policy=language_policy,
+        out_lpf_hz=out_lpf_hz,
         watchdog_enabled=watchdog_enabled,
         watchdog_interval_sec=watchdog_interval,
         watchdog_max_reconnect_attempts=watchdog_max_attempts,

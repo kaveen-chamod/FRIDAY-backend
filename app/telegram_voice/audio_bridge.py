@@ -235,6 +235,37 @@ class StatefulSoftLimiter:
         self.clipping_events = 0
 
 
+class StatefulLowPassFilter:
+    """
+    Stateful 2nd-order Butterworth low-pass filter for outbound speech conditioning.
+    Reduces harsh high-frequency noise and resonance before handoff to NTgCalls/Opus.
+    If cutoff_hz <= 0 or cutoff_hz >= sample_rate / 2, acts as a transparent pass-through.
+    """
+
+    def __init__(self, cutoff_hz: float = 7500.0, sample_rate: int = TG_SAMPLE_RATE) -> None:
+        self.cutoff_hz = float(cutoff_hz)
+        self.sample_rate = sample_rate
+        self.is_active = 0.0 < self.cutoff_hz < (sample_rate / 2.0)
+        if self.is_active:
+            self._sos = signal.butter(2, self.cutoff_hz, btype="lowpass", fs=sample_rate, output="sos")
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+        else:
+            self._sos = None
+            self._zi = None
+
+    def filter_frame(self, frame_bytes: bytes) -> bytes:
+        if not self.is_active or not frame_bytes:
+            return frame_bytes
+        samples = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float64)
+        filtered, self._zi = signal.sosfilt(self._sos, samples, zi=self._zi)
+        clipped = np.clip(np.round(filtered), -32768.0, 32767.0).astype(np.int16)
+        return clipped.tobytes()
+
+    def reset(self) -> None:
+        if self.is_active:
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+
+
 class AudioQualityTracker:
     """
     Real-time audio quality diagnostics tracker.
@@ -385,7 +416,8 @@ class AudioBridge:
         drop_overflow: bool = True,
         enable_highpass: bool = True,
         enable_limiter: bool = True,
-        enable_echo_guard: bool = True,
+        enable_echo_guard: bool = False,
+        out_lpf_hz: int = 7500,
         debug_tap: Any | None = None,
     ) -> None:
         if max_queue_frames < 1:
@@ -401,6 +433,7 @@ class AudioBridge:
         self.enable_highpass = enable_highpass
         self.enable_limiter = enable_limiter
         self.enable_echo_guard = enable_echo_guard
+        self.out_lpf_hz = out_lpf_hz
         self.debug_tap = debug_tap
 
         # Bounded async queues:
@@ -418,6 +451,7 @@ class AudioBridge:
         self._outbound_resampler = StatefulResampler24kTo48k()
         self._inbound_hpf = StatefulHighPassFilter()
         self._outbound_limiter = StatefulSoftLimiter()
+        self._outbound_lpf = StatefulLowPassFilter(cutoff_hz=self.out_lpf_hz)
         self._quality_tracker = AudioQualityTracker()
 
         # Operational locks and state
@@ -555,8 +589,8 @@ class AudioBridge:
                 if self.debug_tap:
                     self.debug_tap.write_inbound_48k(processed_48k)
 
-                # Acoustic Echo Suppression: soft-duck low-level bleed if Friday is speaking
-                if self.enable_echo_guard and self.telegram_queue_size > 0:
+                # Acoustic Echo Suppression: soft-duck low-level bleed ONLY if explicitly enabled
+                if self.enable_echo_guard:
                     s_arr = np.frombuffer(processed_48k, dtype=np.int16).astype(np.float64)
                     if np.sqrt(np.mean(s_arr**2)) < 500.0:
                         processed_48k = (s_arr * 0.25).astype(np.int16).tobytes()
@@ -682,6 +716,8 @@ class AudioBridge:
                         raise
                     if self.enable_limiter:
                         frame_48k = self._outbound_limiter.process_frame(frame_48k)
+                    if self.out_lpf_hz > 0:
+                        frame_48k = self._outbound_lpf.filter_frame(frame_48k)
                     lat_ms = (time.monotonic() - t0) * 1000.0
                     self._quality_tracker.record_outbound(frame_48k, latency_ms=lat_ms)
                     self._outbound_buffer.clear()
@@ -704,6 +740,8 @@ class AudioBridge:
                     raise
                 if self.enable_limiter:
                     frame_48k = self._outbound_limiter.process_frame(frame_48k)
+                if self.out_lpf_hz > 0:
+                    frame_48k = self._outbound_lpf.filter_frame(frame_48k)
                 lat_ms = (time.monotonic() - t0) * 1000.0
                 self._quality_tracker.record_outbound(frame_48k, latency_ms=lat_ms)
                 await self._enqueue_to_telegram(frame_48k)
@@ -751,6 +789,8 @@ class AudioBridge:
                 raise
             if self.enable_limiter:
                 frame_48k = self._outbound_limiter.process_frame(frame_48k)
+            if self.out_lpf_hz > 0:
+                frame_48k = self._outbound_lpf.filter_frame(frame_48k)
             lat_ms = (time.monotonic() - t0) * 1000.0
             self._quality_tracker.record_outbound(frame_48k, latency_ms=lat_ms)
             self._quality_tracker.outbound_fade_flushes += 1
@@ -853,6 +893,7 @@ class AudioBridge:
         self._outbound_buffer.clear()
         self._outbound_resampler.reset()
         self._outbound_limiter.reset()
+        self._outbound_lpf.reset()
 
         # Generate a smooth 10 ms cosine fade-out frame (480 samples decay, 480 silence)
         fade_frame = np.zeros(TG_FRAME_SAMPLES, dtype=np.int16)

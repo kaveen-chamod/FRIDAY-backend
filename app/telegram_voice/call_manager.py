@@ -601,6 +601,7 @@ class CallManager:
                             max_queue_frames=100,
                             max_outbound_frames=outbound_frames,
                             enable_echo_guard=self.settings.enable_echo_guard,
+                            out_lpf_hz=getattr(self.settings, "out_lpf_hz", 7500),
                             debug_tap=debug_tap,
                         )
                         session = CallSession(
@@ -1277,6 +1278,7 @@ class CallManager:
                 max_queue_frames=100,
                 max_outbound_frames=outbound_frames,
                 enable_echo_guard=self.settings.enable_echo_guard,
+                out_lpf_hz=getattr(self.settings, "out_lpf_hz", 7500),
                 debug_tap=debug_tap,
             )
             session = CallSession(

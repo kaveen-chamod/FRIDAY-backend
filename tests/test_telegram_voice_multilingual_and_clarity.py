@@ -685,3 +685,112 @@ def test_25_voice_name_config_and_propagation(monkeypatch):
         settings=settings,
     )
     assert session.voice_name == "Kore"
+
+
+def test_26_echo_guard_default_disabled_and_bit_exact():
+    """Verify echo guard defaults to False and inbound frames are not ducked when disabled."""
+    bridge_default = AudioBridge()
+    assert bridge_default.enable_echo_guard is False
+
+    # Low amplitude speech / quiet frame (RMS < 500)
+    low_amp_sample = np.full(960, 200, dtype=np.int16).tobytes()
+
+    async def _test():
+        # With echo_guard=False, low-level signal is not ducked
+        bridge_disabled = AudioBridge(enable_echo_guard=False)
+        await bridge_disabled.push_telegram_audio(low_amp_sample)
+        out_frame = await bridge_disabled.get_gemini_frame()
+        assert out_frame is not None
+        out_arr_disabled = np.frombuffer(out_frame, dtype=np.int16)
+
+        # With echo_guard=True, low-level signal is ducked by 0.25 (12 dB)
+        bridge_enabled = AudioBridge(enable_echo_guard=True)
+        await bridge_enabled.push_telegram_audio(low_amp_sample)
+        out_frame_ducked = await bridge_enabled.get_gemini_frame()
+        assert out_frame_ducked is not None
+        out_arr_ducked = np.frombuffer(out_frame_ducked, dtype=np.int16)
+
+        # The ducked signal should have ~1/4 the amplitude of the non-ducked signal
+        rms_disabled = np.sqrt(np.mean(out_arr_disabled.astype(np.float64)**2))
+        rms_ducked = np.sqrt(np.mean(out_arr_ducked.astype(np.float64)**2))
+        assert rms_disabled > 0
+        assert rms_ducked < (rms_disabled * 0.35)
+
+    asyncio.run(_test())
+
+
+def test_27_outbound_lpf_attenuation_and_passthrough():
+    """Verify StatefulLowPassFilter attenuates frequencies > cutoff while passing low speech frequencies."""
+    from app.telegram_voice.audio_bridge import StatefulLowPassFilter
+
+    lpf = StatefulLowPassFilter(cutoff_hz=7500.0, sample_rate=48000)
+    assert lpf.is_active is True
+
+    # 1. 1 kHz test (speech band) -> negligible attenuation (< 0.5 dB)
+    num_samples = 4800  # 100 ms at 48k
+    t = np.arange(num_samples) / 48000.0
+    sig_1k = (np.sin(2 * np.pi * 1000.0 * t) * 10000.0).astype(np.int16).tobytes()
+    filtered_1k = lpf.filter_frame(sig_1k)
+    rms_in_1k = np.sqrt(np.mean(np.frombuffer(sig_1k, dtype=np.int16).astype(np.float64)**2))
+    rms_out_1k = np.sqrt(np.mean(np.frombuffer(filtered_1k, dtype=np.int16).astype(np.float64)**2))
+    assert abs(rms_out_1k - rms_in_1k) / rms_in_1k < 0.05  # < 5% difference
+
+    # 2. 16 kHz test (high frequency noise) -> severe attenuation (> 12 dB, i.e. < 25% amplitude)
+    lpf.reset()
+    sig_16k = (np.sin(2 * np.pi * 16000.0 * t) * 10000.0).astype(np.int16).tobytes()
+    filtered_16k = lpf.filter_frame(sig_16k)
+    rms_in_16k = np.sqrt(np.mean(np.frombuffer(sig_16k, dtype=np.int16).astype(np.float64)**2))
+    rms_out_16k = np.sqrt(np.mean(np.frombuffer(filtered_16k, dtype=np.int16).astype(np.float64)**2))
+    assert rms_out_16k < (rms_in_16k * 0.25)
+
+    # 3. Inactive filter (cutoff_hz <= 0) -> bit-for-bit passthrough
+    lpf_inactive = StatefulLowPassFilter(cutoff_hz=0.0, sample_rate=48000)
+    assert lpf_inactive.is_active is False
+    assert lpf_inactive.filter_frame(sig_16k) == sig_16k
+
+
+def test_28_language_policy_sinhala_first_and_variants(monkeypatch):
+    """Verify language policy configuration and instruction injection."""
+    bridge = AudioBridge()
+
+    # 1. sinhala_first policy (default)
+    monkeypatch.setenv("FRIDAY_TG_VOICE_LANGUAGE_POLICY", "sinhala_first")
+    settings = get_telegram_voice_settings()
+    session = GeminiLiveSession(
+        call_id="call_lang_si",
+        numeric_user_id=MASTER_ID,
+        role="MASTER",
+        audio_bridge=bridge,
+        settings=settings,
+    )
+    instruction = session._build_system_instruction()
+    assert "STRICT LANGUAGE ENFORCEMENT (SINHALA-FIRST)" in instruction
+    assert "ABSOLUTE PROHIBITION: You must NEVER reply in Hindi" in instruction
+    assert "ඔයා කියපු එක පැහැදිලි නෑ" in instruction
+
+    # 2. english policy
+    monkeypatch.setenv("FRIDAY_TG_VOICE_LANGUAGE_POLICY", "english")
+    settings_en = get_telegram_voice_settings()
+    session_en = GeminiLiveSession(
+        call_id="call_lang_en",
+        numeric_user_id=MASTER_ID,
+        role="MASTER",
+        audio_bridge=bridge,
+        settings=settings_en,
+    )
+    instruction_en = session_en._build_system_instruction()
+    assert "STRICT LANGUAGE ENFORCEMENT (ENGLISH)" in instruction_en
+
+    # 3. auto policy
+    monkeypatch.setenv("FRIDAY_TG_VOICE_LANGUAGE_POLICY", "auto")
+    settings_auto = get_telegram_voice_settings()
+    session_auto = GeminiLiveSession(
+        call_id="call_lang_auto",
+        numeric_user_id=MASTER_ID,
+        role="MASTER",
+        audio_bridge=bridge,
+        settings=settings_auto,
+    )
+    instruction_auto = session_auto._build_system_instruction()
+    assert "STRICT LANGUAGE ENFORCEMENT (AUTO)" in instruction_auto
+

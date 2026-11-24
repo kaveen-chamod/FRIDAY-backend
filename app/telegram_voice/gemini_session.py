@@ -696,11 +696,32 @@ class GeminiLiveSession:
             else "The caller is a GUEST. Be polite, concise, and helpful, but explain that administrative controls and external messaging are restricted to the Master owner."
         )
 
+        lang_policy = getattr(self.settings, "language_policy", "sinhala_first").lower()
+        if lang_policy == "sinhala_first":
+            policy_rules = (
+                "   - STRICT LANGUAGE ENFORCEMENT (SINHALA-FIRST):\n"
+                "     * Callers primarily speak Sinhala (සිංහල), Singlish, or English.\n"
+                "     * ABSOLUTE PROHIBITION: You must NEVER reply in Hindi, Urdu, or any unrequested language. Do NOT drift or default to Hindi.\n"
+                "     * Always reply in the language of the caller's last full sentence (Sinhala, Singlish, or English).\n"
+                "     * If caller audio is brief, noisy, cut off, or language is uncertain: DO NOT GUESS in Hindi or another language. Ask ONE short clarification: 'ඔයා කියපු එක පැහැදිලි නෑ, ආයෙත් කියන්න පුළුවන්ද? / Sorry, could you repeat that?'\n"
+            )
+        elif lang_policy == "english":
+            policy_rules = (
+                "   - STRICT LANGUAGE ENFORCEMENT (ENGLISH):\n"
+                "     * Always reply in clear, crisp, articulate English.\n"
+            )
+        else:
+            policy_rules = (
+                "   - STRICT LANGUAGE ENFORCEMENT (AUTO):\n"
+                "     * Match caller's spoken language. Never default to Hindi.\n"
+            )
+
         voice_rules = (
             "\n\nCLIENT MODALITY: TELEGRAM_VOICE_CALL (Audio-only 1-on-1 private VoIP call).\n"
             f"{role_guidance}\n"
             "CRITICAL MANDATORY RULES FOR TELEGRAM VOICE CALLS:\n"
             "1. MULTILINGUAL FLUENCY & LANGUAGE IDENTIFICATION:\n"
+            f"{policy_rules}"
             "   - You are fully fluent in Sinhala (සිංහල), Singlish (Sinhala written or spoken using Latin/English letters or phonetic words), and English.\n"
             "   - Automatically detect the caller's language and respond naturally in that same language:\n"
             "     * If the caller speaks Sinhala (e.g. 'ඔයාට මාව ඇහෙනවද?', 'මගේ calendar එක බලන්න', 'මට උදව් කරන්න පුළුවන්ද?'):\n"
