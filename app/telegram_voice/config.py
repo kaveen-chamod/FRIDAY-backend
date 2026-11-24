@@ -48,7 +48,7 @@ class TelegramVoiceSettings:
     voice_name: str = "Aoede"
     debug_audio_dir: str = ""
     playout_max_buffer_s: float = 60.0
-    prefill_ms: float = 120.0
+    prefill_ms: float = 400.0
     start_sensitivity: str = "LOW"
     end_sensitivity: str = "LOW"
     prefix_padding_ms: int = 150
@@ -93,7 +93,7 @@ def get_telegram_voice_settings() -> TelegramVoiceSettings:
 
     debug_audio_dir = os.environ.get("FRIDAY_TG_VOICE_DEBUG_AUDIO_DIR", "").strip()
     playout_max_buffer_s = _env_float("FRIDAY_TG_VOICE_PLAYOUT_MAX_BUFFER_S", 60.0, 5.0, 300.0)
-    prefill_ms = _env_float("FRIDAY_TG_VOICE_PREFILL_MS", 120.0, 0.0, 500.0)
+    prefill_ms = _env_float("FRIDAY_TG_VOICE_PREFILL_MS", 400.0, 120.0, 800.0)
 
     start_sensitivity = os.environ.get("FRIDAY_TG_VOICE_START_SENSITIVITY", "LOW").strip().upper()
     if start_sensitivity not in ("LOW", "HIGH"):
@@ -152,3 +152,46 @@ def get_telegram_voice_settings() -> TelegramVoiceSettings:
         watchdog_backoff_base_sec=watchdog_base_sec,
         watchdog_backoff_max_sec=watchdog_max_sec,
     )
+
+
+class TelegramTokenRedactingFilter(logging.Filter):
+    """
+    Log filter that redacts Telegram bot tokens in URLs (e.g. /bot123456:ABC-DEF...).
+    Prevents token leakage in httpx, httpcore, and telegram log streams.
+    """
+    _PATTERN = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "/bot" in record.msg:
+            record.msg = self._PATTERN.sub("/bot[REDACTED_TOKEN]", record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: (self._PATTERN.sub("/bot[REDACTED_TOKEN]", v) if isinstance(v, str) and "/bot" in v else v)
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    (self._PATTERN.sub("/bot[REDACTED_TOKEN]", v) if isinstance(v, str) and "/bot" in v else v)
+                    for v in record.args
+                )
+        return True
+
+
+def apply_telegram_log_redaction() -> None:
+    """Set external HTTP/Telegram loggers to WARNING and install token redaction filter."""
+    for logger_name in ("httpx", "httpcore", "telegram", "telegram.ext"):
+        log = logging.getLogger(logger_name)
+        log.setLevel(logging.WARNING)
+
+    token_filter = TelegramTokenRedactingFilter()
+    root_log = logging.getLogger()
+    if not any(isinstance(f, TelegramTokenRedactingFilter) for f in root_log.filters):
+        root_log.addFilter(token_filter)
+    for h in root_log.handlers:
+        if not any(isinstance(f, TelegramTokenRedactingFilter) for f in h.filters):
+            h.addFilter(token_filter)
+
+
+# Proactively apply on module import
+apply_telegram_log_redaction()

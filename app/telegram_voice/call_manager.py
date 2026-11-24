@@ -22,6 +22,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import numpy as np
+
 from telethon.tl.functions.phone import (
     AcceptCallRequest,
     ConfirmCallRequest,
@@ -65,6 +67,28 @@ _LOG = logging.getLogger("friday.telegram_voice.call_manager")
 DEFAULT_CALL_MIN_LAYER = 65
 DEFAULT_CALL_MAX_LAYER = 92
 DEFAULT_LIBRARY_VERSIONS = ["13.0.0", "12.0.0", "9.0.0", "8.0.0"]
+
+
+def make_fade_out_frame(last_frame_bytes: bytes | None, fade_samples: int = 240) -> bytes:
+    """Generate a smooth fade-out frame to bridge an underflow transition into silence."""
+    if not last_frame_bytes or len(last_frame_bytes) < 1920:
+        return b"\x00" * 1920
+    samples = np.frombuffer(last_frame_bytes, dtype=np.int16).astype(np.float64)
+    tail_level = float(samples[-1])
+    ramp = np.cos(np.linspace(0, np.pi / 2, fade_samples))
+    out = np.zeros(960, dtype=np.float64)
+    out[:fade_samples] = tail_level * ramp
+    return np.clip(np.round(out), -32768, 32767).astype(np.int16).tobytes()
+
+
+def apply_fade_in(frame_bytes: bytes, fade_samples: int = 240) -> bytes:
+    """Smoothly fade in from zero on the first frame following an underflow recovery."""
+    if not frame_bytes or len(frame_bytes) < 1920:
+        return frame_bytes
+    samples = np.frombuffer(frame_bytes, dtype=np.int16).astype(np.float64)
+    ramp = np.sin(np.linspace(0, np.pi / 2, fade_samples))
+    samples[:fade_samples] = samples[:fade_samples] * ramp
+    return np.clip(np.round(samples), -32768, 32767).astype(np.int16).tobytes()
 
 
 @dataclass
@@ -139,6 +163,18 @@ class CallSession:
     pacing_silence_frames_injected: int = 0
     pacing_longest_gap_ms: float = 0.0
     pacing_send_errors: int = 0
+
+    # Phase C Adaptive Jitter Buffer & Turn Telemetry
+    turn_underflow_count: int = 0
+    turn_silence_before_first_audio: int = 0
+    turn_silence_inside_turn: int = 0
+    turn_silence_after_turn: int = 0
+    turn_longest_gap_ms: float = 0.0
+    turn_prefill_ms_used: float = 0.0
+    turn_first_audio_submitted: bool = False
+    turn_last_frame: bytes | None = None
+    in_underrun: bool = False
+    current_prefill_ms: float = 400.0
 
     def record_event_loop_lag(self, lag_ms: float) -> None:
         """Record an event loop lag sample."""
@@ -952,38 +988,78 @@ class CallManager:
             except Exception:
                 pass
 
-        prefill_ms = getattr(self.settings, "prefill_ms", 120.0)
-        prefill_frames = max(1, int(prefill_ms / 20.0)) if prefill_ms > 0 else 1
+        base_prefill_ms = getattr(self.settings, "prefill_ms", 400.0)
+        session.current_prefill_ms = base_prefill_ms
         TG_SILENCE_FRAME = b"\x00" * 1920
 
         next_send_time = 0.0
         last_submit_time = 0.0
 
+        turn_active_playout = False
+        buffered_frames: list[bytes] = []
+
         try:
             while session.state in ("RINGING", "CONNECTING", "ACTIVE"):
-                # Check queue availability
-                if bridge.telegram_queue_size == 0:
-                    if session.is_in_turn:
-                        # Mid-turn underflow: inject silence frame to preserve WebRTC timeline
-                        frame_48k = TG_SILENCE_FRAME
+                # Handle frame retrieval and adaptive jitter buffer
+                if bridge.telegram_queue_size == 0 and not buffered_frames:
+                    if session.is_in_turn and not session.turn_complete_event.is_set():
+                        # Mid-turn underflow: inject silence frame (with smooth fade-out on transition)
+                        if not session.in_underrun:
+                            session.turn_underflow_count += 1
+                            session.pacing_starvation_events += 1
+                            session.current_prefill_ms = min(800.0, session.current_prefill_ms + 100.0)
+                            frame_48k = make_fade_out_frame(session.turn_last_frame)
+                            session.in_underrun = True
+                        else:
+                            frame_48k = TG_SILENCE_FRAME
+                        session.turn_silence_inside_turn += 1
                         session.pacing_silence_frames_injected += 1
                     else:
-                        # Outside turn / idle: await next frame
+                        # Outside turn or turn finished: reset underrun and await next audio frame
+                        if turn_active_playout:
+                            turn_active_playout = False
+                            session.in_underrun = False
+                            session.turn_last_frame = None
+                            if session.turn_underflow_count == 0:
+                                session.current_prefill_ms = max(base_prefill_ms, session.current_prefill_ms - 25.0)
+
                         frame_48k = await bridge.get_telegram_frame()
                         if frame_48k is None:
                             break
-                        # Starting a new burst/turn: await prefill if more frames are pending
-                        if prefill_frames > 1 and bridge.telegram_queue_size < prefill_frames and not session.turn_complete_event.is_set():
+                        buffered_frames.append(frame_48k)
+
+                        # If starting a conversational turn, wait for adaptive prefill buffer
+                        if session.is_in_turn and not session.turn_complete_event.is_set():
+                            target_prefill_ms = max(session.current_prefill_ms, 450.0)
+                            target_prefill_frames = max(1, int(target_prefill_ms / 20.0))
                             t_wait_start = time.monotonic()
-                            max_wait = min(0.150, (prefill_frames - bridge.telegram_queue_size) * 0.020)
-                            while bridge.telegram_queue_size < prefill_frames and not session.turn_complete_event.is_set():
+                            max_wait = (target_prefill_ms / 1000.0) + 0.350
+                            while (bridge.telegram_queue_size + len(buffered_frames) < target_prefill_frames) and not session.turn_complete_event.is_set():
                                 if time.monotonic() - t_wait_start >= max_wait:
                                     break
                                 await asyncio.sleep(0.005)
+
+                        actual_buffered = bridge.telegram_queue_size + len(buffered_frames)
+                        session.turn_prefill_ms_used = actual_buffered * 20.0
+                        session.turn_first_audio_submitted = True
+                        turn_active_playout = True
+                        frame_48k = buffered_frames.pop(0)
+                        session.turn_last_frame = frame_48k
                 else:
-                    frame_48k = await bridge.get_telegram_frame()
-                    if frame_48k is None:
-                        break
+                    # Frames are available
+                    if buffered_frames:
+                        frame_48k = buffered_frames.pop(0)
+                    else:
+                        frame_48k = await bridge.get_telegram_frame()
+                        if frame_48k is None:
+                            break
+
+                    if session.in_underrun:
+                        # Smooth fade-in recovery from underflow
+                        frame_48k = apply_fade_in(frame_48k)
+                        session.in_underrun = False
+                    session.turn_last_frame = frame_48k
+                    turn_active_playout = True
 
                 now = time.monotonic()
 
@@ -1708,8 +1784,8 @@ class CallManager:
                         _LOG.debug("Error closing Gemini session during immediate hangup: %s", exc)
                 session.audio_bridge.clear_outbound_queue()
             else:
-                if session.hangup_pending:
-                    _LOG.debug("Hangup already pending for call_id=%s (user_id=%d)", session.call_id, user_id)
+                if session.hangup_pending and session.hangup_task and not session.hangup_task.done():
+                    _LOG.debug("Hangup already pending with active drain task for call_id=%s (user_id=%d)", session.call_id, user_id)
                     return True
 
                 queue_frames = getattr(session.audio_bridge, "telegram_queue_size", 0)

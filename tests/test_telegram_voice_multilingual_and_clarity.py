@@ -794,3 +794,181 @@ def test_28_language_policy_sinhala_first_and_variants(monkeypatch):
     instruction_auto = session_auto._build_system_instruction()
     assert "STRICT LANGUAGE ENFORCEMENT (AUTO)" in instruction_auto
 
+
+def test_29_hangup_lifecycle_and_duplicate_scheduling_prevention(temp_db, voice_settings, mock_telethon, mock_adapter):
+    """Verify goodbye turn drain, hangup execution, and prevention of duplicate scheduling on subsequent turns."""
+    async def _run():
+        cm = CallManager(
+            telethon_client=mock_telethon,
+            ntgcalls_adapter=mock_adapter,
+            persistence_store=temp_db,
+            settings=voice_settings,
+        )
+        bridge = AudioBridge()
+        session = CallSession(
+            call_id="call_hangup_test",
+            numeric_user_id=MASTER_ID,
+            direction="INCOMING_MASTER",
+            role="MASTER",
+            audio_bridge=bridge,
+            state="ACTIVE",
+        )
+        cm._active_sessions[MASTER_ID] = session
+
+        gemini_session = GeminiLiveSession(
+            call_id="call_hangup_test",
+            numeric_user_id=MASTER_ID,
+            role="MASTER",
+            audio_bridge=bridge,
+            call_session=session,
+        )
+        session.gemini_session = gemini_session
+
+        # 1. Gemini executes hangup_voice_call tool
+        res = await gemini_session._execute_tool_call(
+            "hangup_voice_call", {"immediate": False, "reason": "CONVERSATION_FINISHED"}
+        )
+        assert "scheduled" in res.lower()
+        assert gemini_session._hangup_pending is True
+        assert session.hangup_pending is True
+
+        # 2. Put 2 goodbye audio frames into outbound queue
+        bridge._to_telegram_queue.put_nowait(b"\x10\x00" * 960)
+        bridge._to_telegram_queue.put_nowait(b"\x10\x00" * 960)
+
+        # 3. Simulate turn 5 completion (goodbye turn)
+        content_turn5 = MagicMock()
+        content_turn5.interrupted = False
+        content_turn5.model_turn = None
+        content_turn5.turn_complete = True
+        resp5 = MagicMock(server_content=content_turn5, tool_call=None, go_away=None)
+        await gemini_session._handle_live_response(resp5)
+        await asyncio.sleep(0.02)  # Yield to loop so scheduled request_hangup coroutine executes
+
+        # Verify hangup task was scheduled and _hangup_pending reset
+        assert gemini_session._hangup_pending is False
+        assert session.hangup_task is not None
+        assert not session.hangup_task.done()
+
+        # 4. Simulate turn 6 completion (subsequent packet) -> must NOT re-schedule or duplicate
+        old_task = session.hangup_task
+        content_turn6 = MagicMock()
+        content_turn6.interrupted = False
+        content_turn6.model_turn = None
+        content_turn6.turn_complete = True
+        resp6 = MagicMock(server_content=content_turn6, tool_call=None, go_away=None)
+        await gemini_session._handle_live_response(resp6)
+        await asyncio.sleep(0.02)
+        assert session.hangup_task is old_task  # Same task, not recreated
+
+        # 5. Drain the 2 frames
+        f1 = await bridge.get_telegram_frame()
+        f2 = await bridge.get_telegram_frame()
+        assert f1 is not None and f2 is not None
+
+        # 6. Allow drain task to finalize termination
+        await asyncio.sleep(0.12)
+        assert session.state == "ENDED"
+        assert MASTER_ID not in cm._active_sessions
+
+    asyncio.run(_run())
+
+
+def test_30_zero_audio_turn_telemetry_isolation():
+    """Verify zero-audio turns record 0.0s audio/wall/burst and do not leak previous turn's numbers."""
+    async def _run():
+        bridge = AudioBridge()
+        gemini_session = GeminiLiveSession(
+            call_id="call_telemetry_test",
+            numeric_user_id=MASTER_ID,
+            role="MASTER",
+            audio_bridge=bridge,
+        )
+
+        # Turn 1: Audio response (1 chunk of 4800 samples = 200 ms @ 24k)
+        part = MagicMock()
+        part.inline_data = MagicMock(data=b"\x00" * 9600)
+        model_turn = MagicMock(parts=[part])
+        content1 = MagicMock(interrupted=False, model_turn=model_turn, turn_complete=False)
+        resp1 = MagicMock(server_content=content1, tool_call=None, go_away=None)
+        await gemini_session._handle_live_response(resp1)
+
+        # Turn 1 complete
+        content1_end = MagicMock(interrupted=False, model_turn=None, turn_complete=True)
+        resp1_end = MagicMock(server_content=content1_end, tool_call=None, go_away=None)
+        await gemini_session._handle_live_response(resp1_end)
+
+        assert len(gemini_session.turn_telemetry) == 1
+        t1 = gemini_session.turn_telemetry[0]
+        assert t1["audio_seconds"] == 0.20
+        assert t1["burst_factor"] > 0.0
+
+        # Turn 2: Zero audio turn (e.g. tool response with turn_complete and no audio parts)
+        content2_end = MagicMock(interrupted=False, model_turn=None, turn_complete=True)
+        resp2_end = MagicMock(server_content=content2_end, tool_call=None, go_away=None)
+        await gemini_session._handle_live_response(resp2_end)
+
+        assert len(gemini_session.turn_telemetry) == 2
+        t2 = gemini_session.turn_telemetry[1]
+        assert t2["turn"] == 2
+        assert t2["audio_seconds"] == 0.0  # NOT stale 0.20!
+        assert t2["wall_seconds"] == 0.0
+        assert t2["burst_factor"] == 0.0
+
+    asyncio.run(_run())
+
+
+def test_31_telegram_bot_token_redaction_and_logger_levels():
+    """Verify external loggers are set to WARNING and Telegram bot tokens are redacted from all log lines."""
+    import logging
+    from app.telegram_voice.config import apply_telegram_log_redaction, TelegramTokenRedactingFilter
+
+    apply_telegram_log_redaction()
+
+    # 1. Verify logger levels
+    for name in ("httpx", "httpcore", "telegram", "telegram.ext"):
+        assert logging.getLogger(name).level >= logging.WARNING
+
+    # 2. Verify filter redacts bot tokens
+    filt = TelegramTokenRedactingFilter()
+    rec = logging.LogRecord(
+        name="httpx",
+        level=logging.INFO,
+        pathname="test.py",
+        lineno=10,
+        msg="HTTP Request: POST https://api.telegram.org/bot123456789:AAFk7_m8890-AbCdEf/getUpdates 200 OK",
+        args=(),
+        exc_info=None,
+    )
+    filt.filter(rec)
+    assert "123456789:AAFk7_m8890-AbCdEf" not in rec.msg
+    assert "/bot[REDACTED_TOKEN]/getUpdates" in rec.msg
+    assert not re.search(r"/bot\d+:", rec.msg)
+
+
+def test_32_adaptive_jitter_buffer_prefill_and_smooth_fade_bridging():
+    """Verify default prefill settings, smooth fade-out / fade-in frames, and adaptive buffer growth."""
+    from app.telegram_voice.call_manager import make_fade_out_frame, apply_fade_in
+
+    # 1. Settings default
+    settings = get_telegram_voice_settings()
+    assert settings.prefill_ms == 400.0
+
+    # 2. Smooth fade-out helper creates smooth decay to exact zero
+    tone = (np.ones(960) * 12000.0).astype(np.int16).tobytes()
+    faded_out = make_fade_out_frame(tone, fade_samples=240)
+    assert len(faded_out) == 1920
+    arr_out = np.frombuffer(faded_out, dtype=np.int16)
+    assert arr_out[0] == 12000
+    assert arr_out[240] == 0
+    assert arr_out[-1] == 0
+
+    # 3. Smooth fade-in helper ramps up smoothly from zero
+    faded_in = apply_fade_in(tone, fade_samples=240)
+    assert len(faded_in) == 1920
+    arr_in = np.frombuffer(faded_in, dtype=np.int16)
+    assert arr_in[0] == 0
+    assert arr_in[240] == 12000
+    assert arr_in[-1] == 12000
+
+

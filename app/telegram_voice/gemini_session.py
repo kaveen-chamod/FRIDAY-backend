@@ -147,6 +147,9 @@ class GeminiLiveSession:
         self.is_in_turn: bool = False
         self.current_turn_start_time: float = 0.0
         self.current_turn_audio_bytes: int = 0
+        self.current_turn_ttfa_ms: float = 0.0
+        self._last_inbound_time: float = 0.0
+        self._turn_chunk_intervals_ms: list[float] = []
         self.turn_telemetry: list[dict[str, Any]] = []
         self.interruption_events: list[dict[str, Any]] = []
         self.false_interrupt_suspects: int = 0
@@ -371,6 +374,7 @@ class GeminiLiveSession:
 
                 self.inbound_frames_sent += 1
                 self.inbound_bytes_sent += len(frame_16k)
+                self._last_inbound_time = time.monotonic()
 
         except asyncio.CancelledError:
             pass
@@ -503,7 +507,9 @@ class GeminiLiveSession:
                         raw_bytes = bytes(audio_data)
                         now_mono = time.monotonic()
                         if self._last_chunk_time > 0.0:
-                            self._inter_chunk_intervals_ms.append((now_mono - self._last_chunk_time) * 1000.0)
+                            interval_ms = (now_mono - self._last_chunk_time) * 1000.0
+                            self._inter_chunk_intervals_ms.append(interval_ms)
+                            self._turn_chunk_intervals_ms.append(interval_ms)
                         self._last_chunk_time = now_mono
                         self._chunk_sizes.append(len(raw_bytes))
 
@@ -511,6 +517,8 @@ class GeminiLiveSession:
                             self.is_in_turn = True
                             self.current_turn_start_time = now_mono
                             self.current_turn_audio_bytes = 0
+                            self.current_turn_ttfa_ms = (now_mono - self._last_inbound_time) * 1000.0 if self._last_inbound_time > 0 else 0.0
+                            self._turn_chunk_intervals_ms.clear()
                             if self.call_session is not None:
                                 self.call_session.is_in_turn = True
                                 if hasattr(self.call_session, "turn_complete_event"):
@@ -528,9 +536,29 @@ class GeminiLiveSession:
             if getattr(content, "turn_complete", False):
                 await self.audio_bridge.flush_outbound()
                 now_mono = time.monotonic()
-                turn_wall_s = max(0.001, now_mono - self.current_turn_start_time) if self.current_turn_start_time > 0 else 0.0
-                turn_audio_s = self.current_turn_audio_bytes / 48000.0  # 24k 16-bit mono = 48,000 bytes/sec
-                burst_factor = turn_audio_s / turn_wall_s if turn_wall_s > 0 else 0.0
+                if self.is_in_turn:
+                    turn_wall_s = max(0.001, now_mono - self.current_turn_start_time) if self.current_turn_start_time > 0 else 0.0
+                    turn_audio_s = self.current_turn_audio_bytes / 48000.0  # 24k 16-bit mono = 48,000 bytes/sec
+                    burst_factor = turn_audio_s / turn_wall_s if turn_wall_s > 0 else 0.0
+                else:
+                    # Zero-audio turn (e.g. tool call or text-only turn)
+                    turn_wall_s = 0.0
+                    turn_audio_s = 0.0
+                    burst_factor = 0.0
+
+                import numpy as np
+                chunk_p50 = float(np.percentile(self._turn_chunk_intervals_ms, 50)) if self._turn_chunk_intervals_ms else 0.0
+                chunk_p95 = float(np.percentile(self._turn_chunk_intervals_ms, 95)) if self._turn_chunk_intervals_ms else 0.0
+                chunk_max = float(np.max(self._turn_chunk_intervals_ms)) if self._turn_chunk_intervals_ms else 0.0
+
+                underflow_count = getattr(self.call_session, "turn_underflow_count", 0) if self.call_session else 0
+                silence_before = getattr(self.call_session, "turn_silence_before_first_audio", 0) if self.call_session else 0
+                silence_inside = getattr(self.call_session, "turn_silence_inside_turn", 0) if self.call_session else 0
+                silence_after = getattr(self.call_session, "turn_silence_after_turn", 0) if self.call_session else 0
+                longest_gap_ms = getattr(self.call_session, "turn_longest_gap_ms", 0.0) if self.call_session else 0.0
+                prefill_ms_used = getattr(self.call_session, "turn_prefill_ms_used", 0.0) if self.call_session else 0.0
+                ttfa_ms = self.current_turn_ttfa_ms
+
                 max_queue_depth = 0
                 if hasattr(self.audio_bridge, "get_quality_diagnostics"):
                     max_queue_depth = self.audio_bridge.get_quality_diagnostics().get("max_telegram_queue_depth", 0)
@@ -541,6 +569,20 @@ class GeminiLiveSession:
                     "wall_seconds": round(turn_wall_s, 2),
                     "burst_factor": round(burst_factor, 2),
                     "max_queue_depth": max_queue_depth,
+                    "underflow_count": underflow_count,
+                    "silence_frames_injected": {
+                        "before_first_audio": silence_before,
+                        "inside_turn": silence_inside,
+                        "after_turn": silence_after,
+                    },
+                    "longest_gap_ms": round(longest_gap_ms, 1),
+                    "inter_chunk_arrival_gap_ms": {
+                        "p50": round(chunk_p50, 1),
+                        "p95": round(chunk_p95, 1),
+                        "max": round(chunk_max, 1),
+                    },
+                    "prefill_ms": round(prefill_ms_used, 1),
+                    "time_to_first_audio_ms": round(ttfa_ms, 1),
                 })
                 self.turns_completed += 1
                 self.is_in_turn = False
@@ -550,17 +592,43 @@ class GeminiLiveSession:
                         self.call_session.turn_complete_event.set()
 
                 _LOG.info(
-                    "Gemini Live turn %d completed for call %s: audio=%.2fs, wall=%.2fs, burst=%.2fx, max_queue=%d (total outbound_chunks=%d, bytes=%d)",
+                    "Gemini Live turn %d completed for call %s: audio=%.2fs, wall=%.2fs, burst=%.2fx, "
+                    "underflows=%d, silence_frames=(before=%d, inside=%d, after=%d), longest_gap=%.1fms, "
+                    "chunk_gaps_ms=(p50=%.1f, p95=%.1f, max=%.1f), prefill_ms=%.1f, ttfa_ms=%.1f "
+                    "(total outbound_chunks=%d, bytes=%d)",
                     self.turns_completed,
                     self.call_id,
                     turn_audio_s,
                     turn_wall_s,
                     burst_factor,
-                    max_queue_depth,
+                    underflow_count,
+                    silence_before,
+                    silence_inside,
+                    silence_after,
+                    longest_gap_ms,
+                    chunk_p50,
+                    chunk_p95,
+                    chunk_max,
+                    prefill_ms_used,
+                    ttfa_ms,
                     self.outbound_chunks_received,
                     self.outbound_bytes_received,
                 )
+
+                # Reset per-turn state to prevent stale numbers for zero-audio turns
+                self.current_turn_audio_bytes = 0
+                self.current_turn_start_time = 0.0
+                self.current_turn_ttfa_ms = 0.0
+                self._turn_chunk_intervals_ms.clear()
+                if self.call_session is not None:
+                    self.call_session.turn_underflow_count = 0
+                    self.call_session.turn_silence_before_first_audio = 0
+                    self.call_session.turn_silence_inside_turn = 0
+                    self.call_session.turn_silence_after_turn = 0
+                    self.call_session.turn_longest_gap_ms = 0.0
+
                 if self._hangup_pending:
+                    self._hangup_pending = False
                     from app.telegram_voice.call_manager import CallManager
                     cm = CallManager.get_active_instance()
                     if cm:
