@@ -2,6 +2,9 @@
 
 # Secrets and integration credentials. Keep each pattern on its own line:
 # in .gitignore, an inline # is treated as part of the filename pattern.
+termux_agent/config.json
+termux_agent/*.local.json
+!termux_agent/config.example.json
 config/api_keys.json
 config/api_keys.json.tmp
 config/certs/
@@ -28,6 +31,8 @@ config/earth_map_cache/
 **/*.key
 **/*.p12
 **/*.pfx
+*.session
+*.session-journal
 
 # Personal data and runtime state
 memory/long_term.json
@@ -82,6 +87,8 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+debug_audio/
+*.wav
 
 # Optional personal/large startup media
 assets/startup_intro.mp4

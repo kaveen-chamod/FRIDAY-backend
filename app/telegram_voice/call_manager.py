@@ -629,9 +629,9 @@ class CallManager:
             )
             self.store.update_call_completion(
                 call_id=call_id,
-                status=reject_status,
+                status=reject_status or "REJECTED_BUSY",
                 duration_seconds=0,
-                summary=reject_summary,
+                summary=reject_summary or "Terminated: BUSY.",
             )
             return
 
@@ -706,7 +706,7 @@ class CallManager:
                 await self.telethon_client(
                     AcceptCallRequest(
                         peer=InputPhoneCall(id=call.id, access_hash=call.access_hash),
-                        g_b=g_b,
+                        g_b=bytes(g_b),
                         protocol=protocol,
                     )
                 )
@@ -877,7 +877,7 @@ class CallManager:
             raw_versions = getattr(proto, "library_versions", None)
             versions = [str(v) for v in raw_versions if isinstance(v, (str, int))] if isinstance(raw_versions, (list, tuple)) else None
 
-            res_conn = self.adapter.connect_p2p(
+            res_conn: Any = self.adapter.connect_p2p(
                 user_id=uid,
                 servers=connections,
                 p2p_allowed=p2p_allowed,
@@ -1009,7 +1009,7 @@ class CallManager:
                 if debug_tap is not None and hasattr(debug_tap, "write_pacer_out_48k"):
                     debug_tap.write_pacer_out_48k(frame_48k)
 
-                res = self.adapter.send_audio_frame(user_id, frame_48k)
+                res: Any = self.adapter.send_audio_frame(user_id, frame_48k)
                 if asyncio.iscoroutine(res) or asyncio.isfuture(res):
                     sent = await res
                 else:
@@ -1155,7 +1155,7 @@ class CallManager:
         def _on_confirm() -> str:
             try:
                 loop = self._get_loop()
-                if loop.is_running():
+                if loop is not None and loop.is_running():
                     asyncio.run_coroutine_threadsafe(
                         self.initiate_confirmed_outbound_call(
                             target_user_id=target_user_id,
@@ -1164,7 +1164,7 @@ class CallManager:
                         ),
                         loop,
                     )
-                else:
+                elif loop is not None:
                     loop.run_until_complete(
                         self.initiate_confirmed_outbound_call(
                             target_user_id=target_user_id,
@@ -1172,6 +1172,8 @@ class CallManager:
                             purpose=clean_purpose,
                         )
                     )
+                else:
+                    raise RuntimeError("No active event loop available to initiate outbound call")
             except Exception as exc:
                 _LOG.error("Failed to dispatch confirmed outbound call: %s", exc)
                 return f"Failed to dispatch outbound call: {exc}"
@@ -1361,7 +1363,7 @@ class CallManager:
 
             try:
                 protocol = self.build_call_protocol(peer_protocol=None)
-                if hasattr(self.telethon_client, "get_input_entity"):
+                if self.telethon_client and hasattr(self.telethon_client, "get_input_entity"):
                     input_user = await self.telethon_client.get_input_entity(target_user_id)
                 else:
                     input_user = InputUser(user_id=target_user_id, access_hash=0)
@@ -1373,7 +1375,7 @@ class CallManager:
                     res = await self.telethon_client(
                         RequestCallRequest(
                             user_id=input_user,
-                            g_a_hash=g_a_hash,
+                            g_a_hash=bytes(g_a_hash),
                             protocol=protocol,
                             random_id=random_id,
                         )
@@ -1475,7 +1477,7 @@ class CallManager:
         def _on_confirm() -> str:
             try:
                 loop = self._get_loop()
-                if loop.is_running():
+                if loop is not None and loop.is_running():
                     asyncio.run_coroutine_threadsafe(
                         self.send_confirmed_message(
                             target_user_id=target_user_id,
@@ -1483,13 +1485,15 @@ class CallManager:
                         ),
                         loop,
                     )
-                else:
+                elif loop is not None:
                     loop.run_until_complete(
                         self.send_confirmed_message(
                             target_user_id=target_user_id,
                             req_id=req_id,
                         )
                     )
+                else:
+                    raise RuntimeError("No active event loop available to send confirmed message")
             except Exception as exc:
                 _LOG.error("Failed to dispatch confirmed outbound message: %s", exc)
                 return f"Failed to dispatch outbound message: {exc}"
@@ -2188,18 +2192,20 @@ class CallManager:
             cid = session.telethon_call_id
             ahash = session.telethon_access_hash
             payload = bytes(data)
+            client = self.telethon_client
 
             async def _send() -> None:
                 try:
-                    await self.telethon_client(
-                        SendSignalingDataRequest(
-                            peer=InputPhoneCall(
-                                id=cid,
-                                access_hash=ahash,
-                            ),
-                            data=payload,
+                    if client is not None:
+                        await client(
+                            SendSignalingDataRequest(
+                                peer=InputPhoneCall(
+                                    id=cid,
+                                    access_hash=ahash,
+                                ),
+                                data=payload,
+                            )
                         )
-                    )
                 except Exception as exc:
                     _LOG.debug("Error sending signaling data to Telethon: %s", exc)
 
