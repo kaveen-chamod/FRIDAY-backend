@@ -972,3 +972,142 @@ def test_32_adaptive_jitter_buffer_prefill_and_smooth_fade_bridging():
     assert arr_in[-1] == 12000
 
 
+def test_33_phase_d_strict_20ms_pacer_no_run_ahead_with_heartbeat(temp_db, voice_settings, mock_telethon):
+    """Phase D: Strict perf_counter 20 ms clock keeps frames_ahead_max <= 3 and min dt >= 15 ms even with 10 ms heartbeat."""
+    async def _run():
+        mock_adapter = MagicMock()
+        mock_adapter.send_audio_frame.return_value = True
+        cm = CallManager(
+            telethon_client=mock_telethon,
+            ntgcalls_adapter=mock_adapter,
+            persistence_store=temp_db,
+            settings=voice_settings,
+        )
+        bridge = AudioBridge(out_lpf_hz=7500)
+        session = CallSession(
+            call_id="call_phase_d_clock",
+            numeric_user_id=MASTER_ID,
+            direction="INCOMING_MASTER",
+            role="MASTER",
+            audio_bridge=bridge,
+            state="ACTIVE",
+        )
+        cm._active_sessions[MASTER_ID] = session
+
+        hb_task = asyncio.create_task(cm._run_event_loop_heartbeat(session))
+        worker_task = asyncio.create_task(cm._run_outbound_audio_worker(session))
+
+        # Simulate a turn of 3 chunks (~300 ms each = 1.5s total) streamed at real-time pace
+        session.is_in_turn = True
+        session.turn_complete_event.clear()
+        chunk_24k = (np.ones(7200) * 5000.0).astype(np.int16).tobytes()  # 300 ms @ 24k -> 15 frames @ 48k
+        for idx in range(4):
+            await bridge.push_gemini_audio(chunk_24k)
+            if idx < 3:
+                await asyncio.sleep(0.28)
+        await bridge.flush_outbound()
+        session.turn_complete_event.set()
+
+        # Wait for all 60 frames to drain at 20 ms pace (~1.25s)
+        t0 = asyncio.get_running_loop().time()
+        while bridge.telegram_queue_size > 0 and (asyncio.get_running_loop().time() - t0) < 3.0:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.06)
+
+        summary = session.get_turn_submit_summary()
+        assert session.tg_outbound_frames >= 55
+        assert summary["frames_ahead_max"] <= 3.0, f"Run-ahead detected: {summary}"
+        assert summary["send_dt_min_ms"] >= 15.0, f"Interval < 15ms burst detected: {summary}"
+        assert summary["send_interval_histogram"]["lt_15ms"] == 0, f"Histogram lt_15ms nonzero: {summary}"
+        assert summary["silence_by_cause"]["re_gate"] == 0
+
+        session.state = "ENDED"
+        hb_task.cancel()
+        await bridge.close()
+        await worker_task
+
+    asyncio.run(_run())
+
+
+def test_34_phase_d_ntgcalls_adapter_splits_1920_into_two_960_subframes():
+    """Phase D: NTgCallsAdapter.send_audio_frame splits 20ms (1920B) into two 10ms (960B) calls for NTgCalls 3.0.7."""
+    from app.telegram_voice.ntgcalls_adapter import NTgCallsAdapter
+
+    adapter = NTgCallsAdapter()
+    adapter._is_initialized = True
+    adapter._frame_data = MagicMock()
+    mock_client = MagicMock()
+    mock_client.send_external_frame.return_value = None
+    adapter._client = mock_client
+
+    frame_1920 = b"\x01" * 960 + b"\x02" * 960
+    ok = adapter.send_audio_frame(12345, frame_1920)
+    assert ok is True
+    assert mock_client.send_external_frame.call_count == 2
+    first_sub = mock_client.send_external_frame.call_args_list[0].args[2]
+    second_sub = mock_client.send_external_frame.call_args_list[1].args[2]
+    assert len(first_sub) == 960 and first_sub == b"\x01" * 960
+    assert len(second_sub) == 960 and second_sub == b"\x02" * 960
+
+
+def test_35_phase_d_underflow_no_regate_and_longest_gap_telemetry(temp_db, voice_settings, mock_telethon):
+    """Phase D: Mid-turn underflow tracks consecutive silence run for longest_gap_ms, resumes immediately without re-gate, and bumps prefill for NEXT turn only."""
+    async def _run():
+        mock_adapter = MagicMock()
+        sent_frames = []
+        mock_adapter.send_audio_frame.side_effect = lambda uid, fr: (sent_frames.append(fr), True)[1]
+
+        cm = CallManager(
+            telethon_client=mock_telethon,
+            ntgcalls_adapter=mock_adapter,
+            persistence_store=temp_db,
+            settings=voice_settings,
+        )
+        bridge = AudioBridge(out_lpf_hz=0, enable_limiter=False)
+        session = CallSession(
+            call_id="call_phase_d_underflow",
+            numeric_user_id=MASTER_ID,
+            direction="INCOMING_MASTER",
+            role="MASTER",
+            audio_bridge=bridge,
+            state="ACTIVE",
+        )
+        cm._active_sessions[MASTER_ID] = session
+        worker_task = asyncio.create_task(cm._run_outbound_audio_worker(session))
+
+        # Turn 1: push 24 frames (480 ms) to pass prefill gate (450 ms)
+        session.is_in_turn = True
+        session.turn_complete_event.clear()
+        pcm_frame = (np.ones(960) * 10000.0).astype(np.int16).tobytes()
+        for _ in range(24):
+            bridge._to_telegram_queue.put_nowait(pcm_frame)
+
+        # Wait long enough for 24 frames (480 ms) + ~100 ms underflow (~5 silence frames)
+        await asyncio.sleep(0.62)
+        assert session.turn_underflow_count >= 1
+        assert session.turn_silence_underflow >= 2
+        assert session.turn_longest_gap_ms >= 40.0
+        assert session.turn_silence_re_gate == 0
+        # Prefill must NOT have grown mid-turn yet; only queued for next turn
+        assert session.current_prefill_ms == voice_settings.prefill_ms
+
+        # Push 2 frames and verify IMMEDIATE resume (no 450 ms re-gate!) with 5 ms fade-in
+        frames_before_resume = len(sent_frames)
+        bridge._to_telegram_queue.put_nowait(pcm_frame)
+        bridge._to_telegram_queue.put_nowait(pcm_frame)
+        await asyncio.sleep(0.06)
+        assert len(sent_frames) >= frames_before_resume + 2
+        # End turn cleanly so next-turn prefill bump applies
+        session.is_in_turn = False
+        session.turn_complete_event.set()
+        await asyncio.sleep(0.05)
+        assert session.current_prefill_ms > voice_settings.prefill_ms
+
+        session.state = "ENDED"
+        await bridge.close()
+        await worker_task
+
+    asyncio.run(_run())
+
+
+

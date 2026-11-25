@@ -14,6 +14,7 @@ Coordinates:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import concurrent.futures
 import logging
 import os
@@ -164,17 +165,71 @@ class CallSession:
     pacing_longest_gap_ms: float = 0.0
     pacing_send_errors: int = 0
 
-    # Phase C Adaptive Jitter Buffer & Turn Telemetry
+    # Phase C/D Adaptive Jitter Buffer & Turn Telemetry
     turn_underflow_count: int = 0
     turn_silence_before_first_audio: int = 0
     turn_silence_inside_turn: int = 0
     turn_silence_after_turn: int = 0
+    turn_silence_initial_gate: int = 0
+    turn_silence_underflow: int = 0
+    turn_silence_re_gate: int = 0
+    turn_cur_silence_run: int = 0
+    turn_max_silence_run: int = 0
     turn_longest_gap_ms: float = 0.0
     turn_prefill_ms_used: float = 0.0
     turn_first_audio_submitted: bool = False
     turn_last_frame: bytes | None = None
     in_underrun: bool = False
     current_prefill_ms: float = 400.0
+    turn_first_gemini_byte_perf: float = 0.0
+    last_caller_speech_perf: float = 0.0
+    turn_ttfa_gemini_ms: float = 0.0
+    turn_ttfa_caller_ms: float = 0.0
+    turn_submit_times_perf: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
+    turn_send_intervals_ms: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
+    turn_submit_first_perf: float = 0.0
+    turn_submit_count: int = 0
+    turn_frames_ahead_max: float = 0.0
+
+    def record_turn_frame_submit(self, t_submit: float, prev_submit: float) -> None:
+        """Record monotonic submit timestamp and compute run-ahead and inter-send intervals."""
+        if self.turn_submit_count == 0:
+            self.turn_submit_first_perf = t_submit
+        self.turn_submit_count += 1
+        self.turn_submit_times_perf.append(t_submit)
+        elapsed = t_submit - self.turn_submit_first_perf
+        ahead = self.turn_submit_count - (elapsed / 0.020)
+        if ahead > self.turn_frames_ahead_max:
+            self.turn_frames_ahead_max = ahead
+        if prev_submit > 0.0:
+            dt_ms = (t_submit - prev_submit) * 1000.0
+            self.turn_send_intervals_ms.append(dt_ms)
+
+    def get_turn_submit_summary(self) -> dict[str, Any]:
+        """Summarize per-turn frame submit intervals, run-ahead, gap runs, and TTFA."""
+        dts = list(self.turn_send_intervals_ms)
+        hist = {
+            "lt_15ms": sum(1 for d in dts if d < 15.0),
+            "15_18ms": sum(1 for d in dts if 15.0 <= d < 18.0),
+            "18_22ms": sum(1 for d in dts if 18.0 <= d <= 22.0),
+            "22_30ms": sum(1 for d in dts if 22.0 < d <= 30.0),
+            "gt_30ms": sum(1 for d in dts if d > 30.0),
+        }
+        return {
+            "frames_ahead_max": round(self.turn_frames_ahead_max, 2),
+            "send_dt_min_ms": round(min(dts), 2) if dts else 0.0,
+            "send_dt_p50_ms": round(float(np.percentile(dts, 50)), 2) if dts else 0.0,
+            "send_dt_p95_ms": round(float(np.percentile(dts, 95)), 2) if dts else 0.0,
+            "send_interval_histogram": hist,
+            "longest_gap_ms": round(self.turn_longest_gap_ms, 1),
+            "silence_by_cause": {
+                "initial_gate": self.turn_silence_initial_gate,
+                "underflow": self.turn_silence_underflow,
+                "re_gate": self.turn_silence_re_gate,
+            },
+            "ttfa_gemini_to_submit_ms": round(self.turn_ttfa_gemini_ms, 1),
+            "ttfa_caller_to_submit_ms": round(self.turn_ttfa_caller_ms, 1),
+        }
 
     def record_event_loop_lag(self, lag_ms: float) -> None:
         """Record an event loop lag sample."""
@@ -957,10 +1012,10 @@ class CallManager:
     async def _run_event_loop_heartbeat(self, session: CallSession) -> None:
         """Measure event loop scheduling lag at 10 ms interval."""
         try:
-            expected = time.monotonic()
+            expected = time.perf_counter()
             while session.state in ("RINGING", "CONNECTING", "ACTIVE"):
                 await asyncio.sleep(0.010)
-                now = time.monotonic()
+                now = time.perf_counter()
                 lag_ms = max(0.0, (now - expected - 0.010) * 1000.0)
                 session.record_event_loop_lag(lag_ms)
                 expected = now
@@ -970,8 +1025,9 @@ class CallManager:
     async def _run_outbound_audio_worker(self, session: CallSession) -> None:
         """
         Continuously read 48 kHz frames from the session's AudioBridge and send to NTgCalls.
-        Paces frames at strict 20 ms wallclock intervals with configurable jitter buffer prefill,
-        absolute deadline clock, and continuous timeline silence injection during mid-turn underruns.
+        Paces frames at a strict 20 ms perf_counter clock (no GetTickCount64 run-ahead drift),
+        gates only at turn start, re-anchors after prefill/pauses, and resumes immediately after
+        mid-turn underflows with 5 ms raised-cosine fades.
         """
         user_id = session.numeric_user_id
         bridge = session.audio_bridge
@@ -992,61 +1048,111 @@ class CallManager:
         session.current_prefill_ms = base_prefill_ms
         TG_SILENCE_FRAME = b"\x00" * 1920
 
-        next_send_time = 0.0
-        last_submit_time = 0.0
+        loop = asyncio.get_running_loop()
+        sleep_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix=f"pacer_{session.call_id[:8]}",
+        )
+
+        def _sync_wait_until(target_perf: float) -> None:
+            rem = target_perf - time.perf_counter()
+            if rem > 0.002:
+                time.sleep(rem - 0.0015)
+            while time.perf_counter() < target_perf:
+                pass
+
+        next_deadline = 0.0
+        last_submit_perf = 0.0
 
         turn_active_playout = False
         buffered_frames: list[bytes] = []
+        pending_next_turn_prefill_bump = 0.0
+        turn_had_underflow = False
+
+        async def _run_turn_start_gate() -> None:
+            nonlocal next_deadline, last_submit_perf, turn_active_playout, turn_had_underflow
+            turn_had_underflow = False
+            if session.is_in_turn and not session.turn_complete_event.is_set():
+                target_prefill_ms = max(session.current_prefill_ms, 450.0)
+                target_prefill_frames = max(1, int(target_prefill_ms / 20.0))
+                t_wait_start = time.perf_counter()
+                max_wait = (target_prefill_ms / 1000.0) + 0.350
+                while (
+                    bridge.telegram_queue_size + len(buffered_frames) < target_prefill_frames
+                ) and not session.turn_complete_event.is_set():
+                    if time.perf_counter() - t_wait_start >= max_wait:
+                        break
+                    await asyncio.sleep(0.005)
+
+            actual_buffered = bridge.telegram_queue_size + len(buffered_frames)
+            session.turn_prefill_ms_used = actual_buffered * 20.0
+            session.turn_first_audio_submitted = False
+            session.turn_ttfa_gemini_ms = 0.0
+            session.turn_ttfa_caller_ms = 0.0
+            session.turn_submit_times_perf.clear()
+            session.turn_send_intervals_ms.clear()
+            session.turn_submit_first_perf = 0.0
+            session.turn_submit_count = 0
+            session.turn_frames_ahead_max = 0.0
+            session.turn_cur_silence_run = 0
+            turn_active_playout = True
+            # Re-anchor clock strictly to "now" after prefill gate (never catch up!)
+            now_reanchor = time.perf_counter()
+            if next_deadline > 0.0 and now_reanchor > next_deadline + 0.040:
+                session.pacing_starvation_events += 1
+                session.pacing_starvation_ms_total += (now_reanchor - next_deadline) * 1000.0
+            next_deadline = now_reanchor
+            last_submit_perf = 0.0
 
         try:
             while session.state in ("RINGING", "CONNECTING", "ACTIVE"):
                 # Handle frame retrieval and adaptive jitter buffer
                 if bridge.telegram_queue_size == 0 and not buffered_frames:
                     if session.is_in_turn and not session.turn_complete_event.is_set():
-                        # Mid-turn underflow: inject silence frame (with smooth fade-out on transition)
+                        # Mid-turn underflow: emit silence ONLY while no audio is available;
+                        # never re-gate mid-turn, and queue prefill bump for NEXT turn only.
                         if not session.in_underrun:
                             session.turn_underflow_count += 1
                             session.pacing_starvation_events += 1
-                            session.current_prefill_ms = min(800.0, session.current_prefill_ms + 100.0)
+                            pending_next_turn_prefill_bump += 100.0
+                            turn_had_underflow = True
                             frame_48k = make_fade_out_frame(session.turn_last_frame)
                             session.in_underrun = True
                         else:
                             frame_48k = TG_SILENCE_FRAME
+                        session.turn_silence_underflow += 1
                         session.turn_silence_inside_turn += 1
                         session.pacing_silence_frames_injected += 1
+                        session.turn_cur_silence_run += 1
+                        if session.turn_cur_silence_run > session.turn_max_silence_run:
+                            session.turn_max_silence_run = session.turn_cur_silence_run
+                            session.turn_longest_gap_ms = session.turn_max_silence_run * 20.0
                     else:
                         # Outside turn or turn finished: reset underrun and await next audio frame
                         if turn_active_playout:
                             turn_active_playout = False
                             session.in_underrun = False
                             session.turn_last_frame = None
-                            if session.turn_underflow_count == 0:
-                                session.current_prefill_ms = max(base_prefill_ms, session.current_prefill_ms - 25.0)
+                            session.turn_cur_silence_run = 0
+                            if pending_next_turn_prefill_bump > 0.0:
+                                session.current_prefill_ms = min(
+                                    800.0, session.current_prefill_ms + pending_next_turn_prefill_bump
+                                )
+                                pending_next_turn_prefill_bump = 0.0
+                            elif not turn_had_underflow:
+                                session.current_prefill_ms = max(
+                                    base_prefill_ms, session.current_prefill_ms - 25.0
+                                )
 
                         frame_48k = await bridge.get_telegram_frame()
                         if frame_48k is None:
                             break
                         buffered_frames.append(frame_48k)
-
-                        # If starting a conversational turn, wait for adaptive prefill buffer
-                        if session.is_in_turn and not session.turn_complete_event.is_set():
-                            target_prefill_ms = max(session.current_prefill_ms, 450.0)
-                            target_prefill_frames = max(1, int(target_prefill_ms / 20.0))
-                            t_wait_start = time.monotonic()
-                            max_wait = (target_prefill_ms / 1000.0) + 0.350
-                            while (bridge.telegram_queue_size + len(buffered_frames) < target_prefill_frames) and not session.turn_complete_event.is_set():
-                                if time.monotonic() - t_wait_start >= max_wait:
-                                    break
-                                await asyncio.sleep(0.005)
-
-                        actual_buffered = bridge.telegram_queue_size + len(buffered_frames)
-                        session.turn_prefill_ms_used = actual_buffered * 20.0
-                        session.turn_first_audio_submitted = True
-                        turn_active_playout = True
+                        await _run_turn_start_gate()
                         frame_48k = buffered_frames.pop(0)
                         session.turn_last_frame = frame_48k
                 else:
-                    # Frames are available
+                    # Frames are available: resume IMMEDIATELY without re-gating if mid-turn
                     if buffered_frames:
                         frame_48k = buffered_frames.pop(0)
                     else:
@@ -1054,34 +1160,51 @@ class CallManager:
                         if frame_48k is None:
                             break
 
-                    if session.in_underrun:
-                        # Smooth fade-in recovery from underflow
+                    if not turn_active_playout:
+                        buffered_frames.insert(0, frame_48k)
+                        await _run_turn_start_gate()
+                        frame_48k = buffered_frames.pop(0)
+                    elif session.in_underrun:
+                        # Smooth 5 ms fade-in recovery from underflow
                         frame_48k = apply_fade_in(frame_48k)
                         session.in_underrun = False
+
+                    session.turn_cur_silence_run = 0
                     session.turn_last_frame = frame_48k
-                    turn_active_playout = True
 
-                now = time.monotonic()
+                now_perf = time.perf_counter()
 
-                # Schedule pacing
-                if next_send_time == 0.0 or now > next_send_time + 0.050:
-                    if next_send_time > 0.0 and now > next_send_time + 0.005:
-                        starvation_duration = (now - next_send_time) * 1000.0
+                # Strict 20 ms clock scheduling: re-anchor on start or after any idle pause (> 40 ms)
+                if next_deadline == 0.0 or now_perf > next_deadline + 0.040:
+                    if next_deadline > 0.0 and now_perf > next_deadline + 0.005:
+                        starvation_duration = (now_perf - next_deadline) * 1000.0
                         session.pacing_starvation_events += 1
                         session.pacing_starvation_ms_total += starvation_duration
-                    next_send_time = now + 0.020
-                    last_submit_time = 0.0
-                else:
-                    delay = next_send_time - now
-                    if delay > 0.001:
-                        await asyncio.sleep(delay)
+                    next_deadline = now_perf
+                    last_submit_perf = 0.0
+                elif next_deadline - now_perf > 0.0005:
+                    await loop.run_in_executor(sleep_executor, _sync_wait_until, next_deadline)
 
-                t_submit = time.monotonic()
-                if last_submit_time > 0.0:
-                    interval_ms = (t_submit - last_submit_time) * 1000.0
+                t_submit = time.perf_counter()
+                if last_submit_perf > 0.0:
+                    interval_ms = (t_submit - last_submit_perf) * 1000.0
                     session.record_pacing_interval(interval_ms, is_cushion=False)
-                last_submit_time = t_submit
-                next_send_time = t_submit + 0.020
+                session.record_turn_frame_submit(t_submit, last_submit_perf)
+
+                if not session.turn_first_audio_submitted and turn_active_playout:
+                    session.turn_first_audio_submitted = True
+                    if session.turn_first_gemini_byte_perf > 0.0:
+                        session.turn_ttfa_gemini_ms = max(
+                            0.0, (t_submit - session.turn_first_gemini_byte_perf) * 1000.0
+                        )
+                    if session.last_caller_speech_perf > 0.0:
+                        session.turn_ttfa_caller_ms = max(
+                            0.0, (t_submit - session.last_caller_speech_perf) * 1000.0
+                        )
+
+                last_submit_perf = t_submit
+                # Advance strictly by +20 ms; clamp only if OS stalled past deadline to prevent < 15 ms catch-up bursts
+                next_deadline = max(next_deadline + 0.020, t_submit + 0.016)
 
                 if debug_tap is not None and hasattr(debug_tap, "write_pacer_out_48k"):
                     debug_tap.write_pacer_out_48k(frame_48k)
@@ -1109,6 +1232,7 @@ class CallManager:
             _LOG.error("Error in outbound audio worker for user_id=%d: %s", user_id, exc, exc_info=True)
             self._schedule_coroutine(self.terminate_call(user_id, reason=f"AUDIO_WORKER_ERROR: {exc}"))
         finally:
+            sleep_executor.shutdown(wait=False, cancel_futures=True)
             if is_windows:
                 try:
                     import ctypes
@@ -2305,6 +2429,10 @@ class CallManager:
                 )
             session.tg_inbound_frames += 1
             session.tg_inbound_bytes += len(pcm_48k_data)
+            if len(pcm_48k_data) >= 2:
+                arr_in = np.frombuffer(pcm_48k_data, dtype=np.int16).astype(np.float64)
+                if float(np.sqrt(np.mean(arr_in * arr_in))) >= 250.0:
+                    session.last_caller_speech_perf = time.perf_counter()
 
             # Push caller 48 kHz audio into the session's isolated AudioBridge
             async def _push_audio() -> None:

@@ -517,9 +517,11 @@ class GeminiLiveSession:
                             self.is_in_turn = True
                             self.current_turn_start_time = now_mono
                             self.current_turn_audio_bytes = 0
+                            now_perf = time.perf_counter()
                             self.current_turn_ttfa_ms = (now_mono - self._last_inbound_time) * 1000.0 if self._last_inbound_time > 0 else 0.0
                             self._turn_chunk_intervals_ms.clear()
                             if self.call_session is not None:
+                                self.call_session.turn_first_gemini_byte_perf = now_perf
                                 self.call_session.is_in_turn = True
                                 if hasattr(self.call_session, "turn_complete_event"):
                                     self.call_session.turn_complete_event.clear()
@@ -557,7 +559,20 @@ class GeminiLiveSession:
                 silence_after = getattr(self.call_session, "turn_silence_after_turn", 0) if self.call_session else 0
                 longest_gap_ms = getattr(self.call_session, "turn_longest_gap_ms", 0.0) if self.call_session else 0.0
                 prefill_ms_used = getattr(self.call_session, "turn_prefill_ms_used", 0.0) if self.call_session else 0.0
-                ttfa_ms = self.current_turn_ttfa_ms
+                submit_summary = (
+                    self.call_session.get_turn_submit_summary()
+                    if self.call_session and hasattr(self.call_session, "get_turn_submit_summary")
+                    else {}
+                )
+                ttfa_gemini_ms = submit_summary.get("ttfa_gemini_to_submit_ms", self.current_turn_ttfa_ms)
+                ttfa_caller_ms = submit_summary.get("ttfa_caller_to_submit_ms", 0.0)
+                frames_ahead_max = submit_summary.get("frames_ahead_max", 0.0)
+                send_dt_min_ms = submit_summary.get("send_dt_min_ms", 0.0)
+                send_hist = submit_summary.get("send_interval_histogram", {})
+                silence_by_cause = submit_summary.get(
+                    "silence_by_cause",
+                    {"initial_gate": silence_before, "underflow": silence_inside, "re_gate": 0},
+                )
 
                 max_queue_depth = 0
                 if hasattr(self.audio_bridge, "get_quality_diagnostics"):
@@ -574,6 +589,7 @@ class GeminiLiveSession:
                         "before_first_audio": silence_before,
                         "inside_turn": silence_inside,
                         "after_turn": silence_after,
+                        "by_cause": silence_by_cause,
                     },
                     "longest_gap_ms": round(longest_gap_ms, 1),
                     "inter_chunk_arrival_gap_ms": {
@@ -582,7 +598,12 @@ class GeminiLiveSession:
                         "max": round(chunk_max, 1),
                     },
                     "prefill_ms": round(prefill_ms_used, 1),
-                    "time_to_first_audio_ms": round(ttfa_ms, 1),
+                    "time_to_first_audio_ms": round(ttfa_gemini_ms, 1),
+                    "ttfa_gemini_to_submit_ms": round(ttfa_gemini_ms, 1),
+                    "ttfa_caller_to_submit_ms": round(ttfa_caller_ms, 1),
+                    "frames_ahead_max": frames_ahead_max,
+                    "send_dt_min_ms": send_dt_min_ms,
+                    "send_interval_histogram": send_hist,
                 })
                 self.turns_completed += 1
                 self.is_in_turn = False
@@ -593,8 +614,9 @@ class GeminiLiveSession:
 
                 _LOG.info(
                     "Gemini Live turn %d completed for call %s: audio=%.2fs, wall=%.2fs, burst=%.2fx, "
-                    "underflows=%d, silence_frames=(before=%d, inside=%d, after=%d), longest_gap=%.1fms, "
-                    "chunk_gaps_ms=(p50=%.1f, p95=%.1f, max=%.1f), prefill_ms=%.1f, ttfa_ms=%.1f "
+                    "underflows=%d, silence_frames=(initial_gate=%d, underflow=%d, re_gate=%d, inside=%d), "
+                    "longest_gap=%.1fms, chunk_gaps_ms=(p50=%.1f, p95=%.1f, max=%.1f), prefill_ms=%.1f, "
+                    "ttfa_gemini_ms=%.1f, ttfa_caller_ms=%.1f, frames_ahead_max=%.2f, send_dt_min=%.2fms, send_hist=%s "
                     "(total outbound_chunks=%d, bytes=%d)",
                     self.turns_completed,
                     self.call_id,
@@ -602,15 +624,20 @@ class GeminiLiveSession:
                     turn_wall_s,
                     burst_factor,
                     underflow_count,
-                    silence_before,
+                    silence_by_cause.get("initial_gate", 0),
+                    silence_by_cause.get("underflow", 0),
+                    silence_by_cause.get("re_gate", 0),
                     silence_inside,
-                    silence_after,
                     longest_gap_ms,
                     chunk_p50,
                     chunk_p95,
                     chunk_max,
                     prefill_ms_used,
-                    ttfa_ms,
+                    ttfa_gemini_ms,
+                    ttfa_caller_ms,
+                    frames_ahead_max,
+                    send_dt_min_ms,
+                    send_hist,
                     self.outbound_chunks_received,
                     self.outbound_bytes_received,
                 )
@@ -625,6 +652,11 @@ class GeminiLiveSession:
                     self.call_session.turn_silence_before_first_audio = 0
                     self.call_session.turn_silence_inside_turn = 0
                     self.call_session.turn_silence_after_turn = 0
+                    self.call_session.turn_silence_initial_gate = 0
+                    self.call_session.turn_silence_underflow = 0
+                    self.call_session.turn_silence_re_gate = 0
+                    self.call_session.turn_cur_silence_run = 0
+                    self.call_session.turn_max_silence_run = 0
                     self.call_session.turn_longest_gap_ms = 0.0
 
                 if self._hangup_pending:

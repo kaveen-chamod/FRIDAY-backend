@@ -326,26 +326,31 @@ class NTgCallsAdapter:
     def send_audio_frame(self, user_id: int, pcm_48k_frame: bytes) -> bool:
         """
         Push 20 ms of 48 kHz mono 16-bit PCM (1,920 bytes) to the Telegram caller.
+        Splits each 20 ms (1,920-byte) frame into two 10 ms (960-byte) WebRTC native sub-frames
+        because NTgCalls 3.0.7's ExternalAudio capture expects 10 ms frames per send_external_frame call.
         """
         if not self.is_initialized or len(pcm_48k_frame) != 1920 or self._client is None:
             return False
         try:
-            fut = self._client.send_external_frame(
-                user_id,
-                ntgcalls.StreamDevice.MICROPHONE,
-                pcm_48k_frame,
-                self._frame_data,
-            )
-            if asyncio.iscoroutine(fut):
-                self._schedule_coroutine(fut)
-            elif hasattr(fut, "add_done_callback"):
-                def _on_frame_done(f: Any) -> None:
-                    try:
-                        if not (hasattr(f, "cancelled") and f.cancelled()):
-                            f.result()
-                    except Exception as exc:
-                        _LOG.debug("Error in async send_external_frame result for user_id=%d: %s", user_id, exc)
-                fut.add_done_callback(_on_frame_done)
+            # Split 1920-byte 20ms frame into two 960-byte 10ms sub-frames (480 samples each @ 48 kHz)
+            for offset in (0, 960):
+                sub_frame = pcm_48k_frame[offset : offset + 960]
+                fut = self._client.send_external_frame(
+                    user_id,
+                    ntgcalls.StreamDevice.MICROPHONE,
+                    sub_frame,
+                    self._frame_data,
+                )
+                if asyncio.iscoroutine(fut):
+                    self._schedule_coroutine(fut)
+                elif hasattr(fut, "add_done_callback"):
+                    def _on_frame_done(f: Any) -> None:
+                        try:
+                            if not (hasattr(f, "cancelled") and f.cancelled()):
+                                f.result()
+                        except Exception as exc:
+                            _LOG.debug("Error in async send_external_frame result for user_id=%d: %s", user_id, exc)
+                    fut.add_done_callback(_on_frame_done)
             return True
         except Exception as exc:
             is_not_found = (
