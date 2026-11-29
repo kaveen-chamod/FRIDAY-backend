@@ -454,8 +454,17 @@ async def lifespan(application: FastAPI):
     event_loop = asyncio.get_running_loop()
     bridge = WebPlayerBridge()
     bridge.set_loop(event_loop)
+    from app.backup_manager import BackupManager, bind_default_backup_manager
+
+    backup_manager = BackupManager()
+    backup_manager.bind_loop(event_loop)
+    bind_default_backup_manager(backup_manager)
+    application.state.backup_manager = backup_manager
+    await asyncio.to_thread(backup_manager.restore_from_supabase)
+
     telegram = None
     telegram_retry_task: asyncio.Task | None = None
+    backup_loop_task: asyncio.Task | None = None
     telegram_voice = None
     scheduler_service: Any = None
     proactive_daemon: Any = None
@@ -755,9 +764,20 @@ async def lifespan(application: FastAPI):
         await proactive_daemon.start()
         application.state.proactive_daemon = proactive_daemon
         agent.proactive_daemon = proactive_daemon
+
+        if backup_manager.is_configured():
+            backup_loop_task = asyncio.create_task(
+                backup_manager.periodic_loop(),
+                name="friday-periodic-backup",
+            )
         yield
     finally:
         try:
+            if backup_loop_task is not None:
+                backup_loop_task.cancel()
+                await asyncio.gather(
+                    backup_loop_task, return_exceptions=True
+                )
             if telegram_voice is not None:
                 try:
                     await telegram_voice.disconnect()
@@ -796,6 +816,12 @@ async def lifespan(application: FastAPI):
                 if simulation_service is not None:
                     await simulation_service.shutdown()
             finally:
+                try:
+                    await backup_manager.shutdown(timeout_seconds=12.0)
+                except Exception as exc:
+                    _LOG.warning("[backup] Final shutdown backup encountered an error: %s", exc)
+                finally:
+                    bind_default_backup_manager(None)
                 bridge.set_loop(None)
 
 
@@ -985,11 +1011,16 @@ def _agent(request: Request) -> FridayAgent:
 
 
 @app.get("/health")
-async def health(request: Request) -> dict[str, str]:
+async def health(request: Request) -> dict[str, Any]:
     manager = getattr(request.app.state, "succession", None)
-    if manager is not None and manager.is_locked_down():
-        return {"status": "SANCTUARY_LOCKDOWN", "assistant": "F.R.I.D.A.Y."}
-    return {"status": "ok", "assistant": "F.R.I.D.A.Y."}
+    backup_mgr = getattr(request.app.state, "backup_manager", None)
+    payload: dict[str, Any] = {
+        "status": "SANCTUARY_LOCKDOWN" if (manager is not None and manager.is_locked_down()) else "ok",
+        "assistant": "F.R.I.D.A.Y.",
+    }
+    if backup_mgr is not None:
+        payload["backup"] = backup_mgr.get_diagnostics()
+    return payload
 
 
 @app.post("/api/telegram-webhook")

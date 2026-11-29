@@ -59,6 +59,7 @@ google-auth-oauthlib
 tinytuya
 
 # ── Cloud/headless integrations ──────────────────────────────────────────────
+supabase>=2.0.0,<3
 python-telegram-bot>=21,<23
 telethon>=1.36.0,<2
 ntgcalls==3.0.7

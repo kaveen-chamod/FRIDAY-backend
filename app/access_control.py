@@ -395,6 +395,11 @@ def configure_master_passphrase(passphrase: str) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, MASTER_AUTH_FILE)
+            try:
+                from app.backup_manager import notify_persistent_write
+                notify_persistent_write("master_auth")
+            except Exception:
+                pass
         finally:
             temporary.unlink(missing_ok=True)
 
