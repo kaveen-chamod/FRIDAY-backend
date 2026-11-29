@@ -3,17 +3,9 @@ core/confirm.py — a confirmation the model cannot forge.
 
 THE DESIGN HERE
     The confirmation token is issued by the *interface*, never by the model:
-
-      1. An action calls `request(...)` with a callable that does the real work.
-      2. This module hands the UI a banner with CONFIRM / CANCEL and returns
-         IMMEDIATELY with a sentence for the model to say out loud.
-      3. If — and only if — the user presses CONFIRM or says the exact voice
-         phrase "confirm action" while a request is pending, `resolve()` runs
-         the stored callable off the Qt thread. CANCEL has matching paths.
-
-    Nothing blocks. The model keeps talking while the banner is up, so this
-    costs no latency at all; in fact it is cheaper than the old gate, which
-    burned two tool round trips (reject, then re-call) on every shutdown.
+    the HUD (or an exact spoken phrase, speaker-checked) resolves a pending
+    action. Nothing blocks. The model keeps talking while the banner is up, so
+    this costs no latency at all.
 
 WHAT BELONGS HERE AND WHAT DOES NOT
     Only genuinely irreversible things. Anything that can be reversed should be

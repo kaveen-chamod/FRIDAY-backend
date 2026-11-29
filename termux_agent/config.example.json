@@ -1,0 +1,23 @@
+{
+  "backend_url": "https://your-friday-instance.com",
+  "agent_id": "fnla_example12345678",
+  "agent_secret": "fnls_REPLACE_WITH_YOUR_ENROLLED_AGENT_SECRET_TOKEN",
+  "approved_cidrs": [
+    "192.168.1.0/24"
+  ],
+  "explicit_approved_ips": [],
+  "allowed_ports": [
+    80,
+    443,
+    22,
+    8080
+  ],
+  "max_targets": 16,
+  "max_concurrency": 5,
+  "connect_timeout_seconds": 1.5,
+  "poll_interval_seconds": 10.0,
+  "heartbeat_interval_seconds": 30.0,
+  "max_task_duration_seconds": 180.0,
+  "enable_wifi_telemetry": false
+}
+

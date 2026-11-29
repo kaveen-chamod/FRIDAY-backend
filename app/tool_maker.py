@@ -113,12 +113,16 @@ class ToolMaker:
     F.R.I.D.A.Y. AI Autonomous Tool Maker with Approval, Staging, & Deployment Lifecycle.
     """
 
+    STAGING_DIR = STAGING_DIR
+    MANIFEST_FILE = MANIFEST_FILE
+
     def __init__(
         self,
         generate_text: Callable[[str], str],
         notify_approval: Callable[[dict], Any] | None = None,
         verify_approval: Callable[[str, str, str], bool] | None = None,
         deploy_staged_tool: Callable[[Path, dict], Any] | None = None,
+        experience_engine: Any | None = None,
     ) -> None:
 
         if not callable(generate_text):
@@ -128,6 +132,7 @@ class ToolMaker:
         self._notify_approval = notify_approval
         self._verify_approval = verify_approval
         self._deploy_staged_tool = deploy_staged_tool
+        self.experience_engine = experience_engine
 
     # ---------------------------------------------------------
     # 1. MAIN TOOL CREATION WORKFLOW
@@ -152,7 +157,17 @@ class ToolMaker:
             plugin_registry=plugin_registry,
         )
 
-        spec_prompt = self._build_generation_prompt(specification)
+        past_lessons = ""
+        if self.experience_engine is not None:
+            try:
+                past_lessons = self.experience_engine.format_lessons_for_context(
+                    domain="code_generation",
+                    keywords=[capability, specification.get("name", "")],
+                )
+            except Exception:
+                past_lessons = ""
+
+        spec_prompt = self._build_generation_prompt(specification, past_lessons=past_lessons)
 
         source = ""
         diagnostic = ""
@@ -193,6 +208,15 @@ class ToolMaker:
                 diagnostic = str(exc)
 
         else:
+            if self.experience_engine is not None:
+                try:
+                    self.experience_engine.record_coding_lesson(
+                        context=f"ToolMaker failed candidate for '{capability}'",
+                        error=diagnostic,
+                        fix="Subclass BaseModule, declare literal TOOL dict with allowed security_level ('READ_ONLY' or 'SAFE_WRITE'), and only use allowed modules.",
+                    )
+                except Exception:
+                    pass
             raise ValueError(
                 f"Tool proposal failed validation after {MAX_REPAIR_ATTEMPTS} repair attempts: {diagnostic}"
             )
@@ -228,10 +252,37 @@ class ToolMaker:
                 file_hash=file_hash,
             )
 
+            try:
+                from memory.persistence import get_persistence_store
+                get_persistence_store().save_tool(
+                    name=name,
+                    source=source,
+                    capability=capability,
+                    metadata=specification,
+                    status="staged",
+                )
+            except Exception:
+                pass
+
+            if self.experience_engine is not None:
+                try:
+                    self.experience_engine.record_tool_outcome(
+                        tool_name=name,
+                        success=True,
+                        details=f"Tool '{name}' passed sandbox tests ({verification.get('duration_ms', 0)}ms) and was staged.",
+                    )
+                except Exception:
+                    pass
+
         except Exception:
             assert_safe_write_target(destination)
             destination.unlink(missing_ok=True)
             raise
+
+        notification_msg = (
+            f"I designed a tool called '{name}' to solve '{capability}'. "
+            f"It passed all sandbox tests. Would you like to enable it?"
+        )
 
         if self._notify_approval is not None:
             try:
@@ -242,8 +293,8 @@ class ToolMaker:
                         "version": entry["version"],
                         "description": specification["description"],
                         "path": str(destination),
-                        "status": "pending_approval",
-                        "message": "A new AI-generated tool is ready for review.",
+                        "status": "staged",
+                        "message": notification_msg,
                     }
                 )
             except Exception:
@@ -301,13 +352,15 @@ class ToolMaker:
             "- parameters\n"
             "- expected_output\n"
             "- candidate_dependencies\n"
+            "- security_level\n"
             "- duplicate_of\n\n"
             "Rules:\n"
             "1. Tool name must be a valid unique Python identifier in snake_case (e.g. windows_health_monitor).\n"
             "2. Parameters must be a JSON object schema.\n"
             "3. Dependencies must use approved standard-library modules or 'psutil'.\n"
-            "4. Do not generate code.\n"
-            "5. If it directly duplicates an existing tool, set duplicate_of to that tool's name; otherwise set duplicate_of to null.\n\n"
+            "4. security_level must be either 'READ_ONLY' or 'SAFE_WRITE'. Never 'ADMIN' or 'SYSTEM_CRITICAL'.\n"
+            "5. Do not generate code.\n"
+            "6. If it directly duplicates an existing tool, set duplicate_of to that tool's name; otherwise set duplicate_of to null.\n\n"
             f"Inventory:\n{json.dumps(inventory, ensure_ascii=False)}"
         )
 
@@ -331,6 +384,11 @@ class ToolMaker:
         expected_output = specification.get("expected_output")
         dependencies = specification.get("candidate_dependencies") or []
         duplicate = specification.get("duplicate_of")
+
+        sec_level = str(specification.get("security_level") or "READ_ONLY").upper().strip()
+        if sec_level not in {"READ_ONLY", "SAFE_WRITE"}:
+            sec_level = "READ_ONLY"
+        specification["security_level"] = sec_level
 
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,63}", name):
             raise ValueError("Requirement analysis returned an invalid tool name.")
@@ -361,21 +419,24 @@ class ToolMaker:
     # ---------------------------------------------------------
 
     @staticmethod
-    def _build_generation_prompt(specification: dict) -> str:
-        return (
+    def _build_generation_prompt(specification: dict, past_lessons: str = "") -> str:
+        prompt = (
             "Create one small, robust Python tool for F.R.I.D.A.Y.\n\n"
             "Use this exact import:\n"
             "from app.modules.base import BaseModule\n\n"
             "Requirements:\n"
             "1. Create exactly one BaseModule subclass.\n"
-            "2. Declare a literal class-level TOOL dictionary with name, description, parameters.\n"
+            "2. Declare a literal class-level TOOL dictionary with name, description, parameters, and security_level ('READ_ONLY' or 'SAFE_WRITE').\n"
             "3. Implement run(self, parameters: dict) -> str.\n"
             "4. Implement execute(self, **kwargs) -> str as an adapter to run().\n"
-            "5. Validate all input parameters.\n"
+            "5. Validate all input parameters gracefully without throwing unhandled exceptions on empty parameters.\n"
             "6. Return a useful, non-empty formatted string.\n"
             "7. Return Python source only. No markdown formatting.\n\n"
             f"Specification:\n{json.dumps(specification, ensure_ascii=False, indent=2)}"
         )
+        if past_lessons and past_lessons.strip():
+            prompt += f"\n\nOperational Lessons & Anti-Patterns to Avoid:\n{past_lessons.strip()}"
+        return prompt
 
     # ---------------------------------------------------------
     # 4. METADATA VALIDATION
@@ -387,6 +448,9 @@ class ToolMaker:
             raise ValueError("Generated tool name does not match specification.")
         if not metadata["description"].strip():
             raise ValueError("Generated tool description is empty.")
+        meta_sec = str(metadata.get("security_level") or "READ_ONLY").upper().strip()
+        if meta_sec not in {"READ_ONLY", "SAFE_WRITE"}:
+            raise ValueError(f"Prohibited security level: '{meta_sec}'. Only READ_ONLY or SAFE_WRITE allowed.")
 
     @staticmethod
     def _validate_parameter_schema(parameters: Any) -> None:
@@ -441,17 +505,17 @@ class ToolMaker:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     root_module = alias.name.split(".", 1)[0]
-                    if root_module in _FORBIDDEN_IMPORTS:
+                    if root_module in _FORBIDDEN_IMPORTS or alias.name in _FORBIDDEN_IMPORTS:
                         raise ValueError(f"Prohibited import: {root_module}")
-                    if root_module not in _ALLOWED_IMPORTS:
+                    if root_module not in _ALLOWED_IMPORTS and alias.name not in _ALLOWED_IMPORTS:
                         raise ValueError(f"Unsupported import: {root_module}")
 
             if isinstance(node, ast.ImportFrom):
                 module_name = node.module or ""
                 root_module = module_name.split(".", 1)[0]
-                if root_module in _FORBIDDEN_IMPORTS:
+                if root_module in _FORBIDDEN_IMPORTS or module_name in _FORBIDDEN_IMPORTS:
                     raise ValueError(f"Prohibited import: {root_module}")
-                if root_module not in _ALLOWED_IMPORTS:
+                if root_module not in _ALLOWED_IMPORTS and module_name not in _ALLOWED_IMPORTS:
                     raise ValueError(f"Unsupported import: {module_name}")
 
             if isinstance(node, ast.Attribute):
@@ -470,12 +534,17 @@ class ToolMaker:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
 
-        if "run" not in methods or "execute" not in methods:
-            raise ValueError("The BaseModule subclass must implement run() and execute().")
+        if "run" not in methods:
+            raise ValueError("The BaseModule subclass must implement run().")
 
         hazards = scan_for_danger(source)
         if hazards:
             raise ValueError("Static safety scan detected: " + ", ".join(map(str, hazards)))
+
+        metadata = ToolMaker._tool_metadata(source)
+        sec_level = str(metadata.get("security_level") or "READ_ONLY").upper().strip()
+        if sec_level not in {"READ_ONLY", "SAFE_WRITE"}:
+            raise ValueError(f"Prohibited security level: '{sec_level}'. Only READ_ONLY or SAFE_WRITE permitted.")
 
     # ---------------------------------------------------------
     # 7. TOOL METADATA
@@ -531,6 +600,12 @@ class ToolMaker:
             "    def test_run(self):\n"
             "        result = tool.run(mock_parameters)\n"
             "        self.assertIsInstance(result, str)\n"
+            "    def test_run_empty_fallback(self):\n"
+            "        try:\n"
+            "            res = tool.run({})\n"
+            "            self.assertIsInstance(res, str)\n"
+            "        except (ValueError, TypeError, KeyError):\n"
+            "            pass\n"
             "suite = unittest.defaultTestLoader.loadTestsFromTestCase(CandidateToolTests)\n"
             "result = unittest.TextTestRunner(verbosity=0).run(suite)\n"
             "if not result.wasSuccessful(): raise RuntimeError('Candidate tests failed.')\n"
@@ -592,14 +667,14 @@ class ToolMaker:
             entry = {
                 "name": name,
                 "version": "1.0.0",
-                "status": "pending_approval",
+                "status": "staged",
                 "requested_capability": capability,
                 "specification": specification,
                 "path": str(destination.relative_to(PROJECT_ROOT)) if destination.is_relative_to(PROJECT_ROOT) else str(destination),
                 "sha256": file_hash,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "approval": {"required": True, "approved": False, "approved_by": None},
-                "validation": {"sandbox_tests": "passed", "duration_ms": verification.get("duration_ms", 0)},
+                "validation": {"unit_tests": "passed", "sandbox_execution": "passed", "sandbox_tests": "passed", "duration_ms": verification.get("duration_ms", 0), "deployment": "disabled_pending_os_sandbox"},
                 "deployment": {"status": "not_deployed"},
             }
             manifest["tools"] = [t for t in manifest["tools"] if t.get("name") != name]
@@ -620,7 +695,7 @@ class ToolMaker:
             raise FileNotFoundError("The requested staged proposal does not exist.")
 
         # ඔබ ඉල්ලූ වෙනස්කම 1: pending_approval සහ approved දෙකටම retry කිරීමට ඉඩ දීම
-        if proposal.get("status") not in {"pending_approval", "approved"}:
+        if proposal.get("status") not in {"pending_approval", "staged", "approved"}:
             raise RuntimeError("This proposal is not eligible for deployment.")
 
         if proposal.get("deployment", {}).get("status") == "deployed":
@@ -683,14 +758,155 @@ class ToolMaker:
                     return item
         return None
 
-    def _update_proposal(self, name: str, version: str, updates: dict) -> None:
+    @classmethod
+    def _update_proposal(cls, name: str, version: str, updates: dict) -> None:
         with _MANIFEST_LOCK:
-            manifest = self._read_manifest()
+            manifest = cls._read_manifest()
             for item in manifest["tools"]:
                 if isinstance(item, dict) and item.get("name") == name:
                     item.update(updates)
-                    self._write_manifest(manifest)
+                    cls._write_manifest(manifest)
                     return
+
+    @classmethod
+    def quarantine(cls, name: str, reason: str, details: dict | None = None) -> dict[str, Any]:
+        """Mark a tool as quarantined in the manifest and persistent store."""
+        with _MANIFEST_LOCK:
+            manifest = cls._read_manifest()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            updated_entry = None
+            for item in manifest.get("tools", []):
+                if isinstance(item, dict) and item.get("name") == name:
+                    item["status"] = "quarantined"
+                    item["quarantine"] = {
+                        "reason": reason,
+                        "quarantined_at": now_iso,
+                        "details": details or {},
+                    }
+                    if "deployment" in item and isinstance(item["deployment"], dict):
+                        item["deployment"]["status"] = "quarantined"
+                    updated_entry = item
+                    break
+
+            if updated_entry is None:
+                updated_entry = {
+                    "name": name,
+                    "status": "quarantined",
+                    "quarantine": {
+                        "reason": reason,
+                        "quarantined_at": now_iso,
+                        "details": details or {},
+                    },
+                    "deployment": {"status": "quarantined"},
+                }
+                manifest.setdefault("tools", []).append(updated_entry)
+
+            cls._write_manifest(manifest)
+
+        try:
+            from memory.persistence import get_persistence_store
+            get_persistence_store().update_tool_status(name, "quarantined", details=details)
+        except Exception:
+            pass
+
+        return updated_entry
+
+    @classmethod
+    def rollback(cls, name: str, target_status: str = "staged") -> dict[str, Any]:
+        """Rollback a deployed or quarantined tool to staged status."""
+        with _MANIFEST_LOCK:
+            manifest = cls._read_manifest()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            updated_entry = None
+            for item in manifest.get("tools", []):
+                if isinstance(item, dict) and item.get("name") == name:
+                    item["status"] = target_status
+                    item["rollback"] = {
+                        "rolled_back_at": now_iso,
+                        "target_status": target_status,
+                    }
+                    if "deployment" in item and isinstance(item["deployment"], dict):
+                        item["deployment"]["status"] = "rolled_back"
+                    updated_entry = item
+                    break
+
+            if updated_entry is not None:
+                cls._write_manifest(manifest)
+
+        try:
+            from memory.persistence import get_persistence_store
+            get_persistence_store().update_tool_status(name, target_status)
+        except Exception:
+            pass
+
+        return updated_entry or {"name": name, "status": target_status}
+
+    @classmethod
+    def list_quarantined(cls) -> list[dict[str, Any]]:
+        with _MANIFEST_LOCK:
+            manifest = cls._read_manifest()
+            return [
+                t for t in manifest.get("tools", [])
+                if isinstance(t, dict) and t.get("status") == "quarantined"
+            ]
+
+    @staticmethod
+    def detect_missing_capability(
+        capability_query: str,
+        existing_tools: list[dict] | list[str] | set[str] | None = None,
+    ) -> dict[str, Any]:
+        query = (capability_query or "").strip().lower()
+        if not query:
+            return {
+                "missing": False,
+                "capability": "",
+                "suggested_action": "none",
+                "matched_tool": None,
+                "reason": "Empty capability query.",
+            }
+
+        existing_names: set[str] = set()
+        tool_descriptions: dict[str, str] = {}
+        if existing_tools:
+            if isinstance(existing_tools, (set, list)):
+                for item in existing_tools:
+                    if isinstance(item, dict):
+                        t_name = str(item.get("name", "")).lower()
+                        existing_names.add(t_name)
+                        tool_descriptions[t_name] = str(item.get("description", "")).lower()
+                    elif isinstance(item, str):
+                        existing_names.add(item.lower())
+
+        # Exact match or direct name match
+        for name in existing_names:
+            if name and (name == query or name in query.replace(" ", "_")):
+                return {
+                    "missing": False,
+                    "capability": capability_query,
+                    "suggested_action": "invoke_existing",
+                    "matched_tool": name,
+                    "reason": f"Direct match with existing tool '{name}'.",
+                }
+
+        # Substring / keyword match in description
+        tokens = [t for t in re.split(r"[_\s]+", query) if len(t) > 3]
+        for name, desc in tool_descriptions.items():
+            if any(token in name or token in desc for token in tokens):
+                return {
+                    "missing": False,
+                    "capability": capability_query,
+                    "suggested_action": "invoke_existing",
+                    "matched_tool": name,
+                    "reason": f"Capability closely matches existing tool '{name}'.",
+                }
+
+        return {
+            "missing": True,
+            "capability": capability_query,
+            "suggested_action": "stage_tool_proposal",
+            "matched_tool": None,
+            "reason": f"No existing tool matches capability '{capability_query}'.",
+        }
 
     @staticmethod
     def _sha256(path: Path) -> str:

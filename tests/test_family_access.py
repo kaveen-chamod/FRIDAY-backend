@@ -344,7 +344,7 @@ class FamilyApiRouteTests(unittest.TestCase):
     def test_headless_voice_and_master_routes_exist(self):
         from app.main import app
 
-        paths = {route.path for route in app.routes}
+        paths = {getattr(route, "path", "") for route in app.routes}
         self.assertTrue({
             "/api/master/setup",
             "/api/master/verify",

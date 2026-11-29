@@ -70,7 +70,8 @@ def _resolve_audio_tool_paths() -> tuple[str, str]:
                 _STATIC_FFMPEG_PROVISION_FAILED = True
                 _LOG.warning(
                     "[FFmpeg] Warning: Automated static FFmpeg provisioning "
-                    "failed: %s. Server proceeding with runtime fallbacks.",
+                    "failed: %s. Server proceeding with runtime fallbacks. "
+                    "FFmpeg not provisioned, runtime fallbacks active.",
                     exc,
                 )
                 raise RuntimeError(

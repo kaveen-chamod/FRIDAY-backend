@@ -197,6 +197,7 @@ def test_telegram_voice_settings(monkeypatch):
     # Test unconfigured state
     monkeypatch.delenv("FRIDAY_TELEGRAM_USER_API_ID", raising=False)
     monkeypatch.delenv("FRIDAY_TELEGRAM_USER_API_HASH", raising=False)
+    monkeypatch.delenv("FRIDAY_TG_VOICE_ALLOW_GUEST_CALLS", raising=False)
     s = get_telegram_voice_settings()
     assert s.is_configured is False
 

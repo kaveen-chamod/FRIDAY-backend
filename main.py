@@ -47,10 +47,16 @@ import secrets
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from dotenv import load_dotenv
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Load .env without overriding already-exported environment variables
+_ENV_PATH = _PROJECT_ROOT / ".env"
+if _ENV_PATH.is_file():
+    load_dotenv(_ENV_PATH, override=False)
 
 # Qt WebEngine's Chromium renderer is hardware accelerated by default, but
 # explicitly request GPU rasterization for the canvas-heavy Holo UI. Do this

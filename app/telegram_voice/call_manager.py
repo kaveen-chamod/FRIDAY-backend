@@ -16,8 +16,11 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import concurrent.futures
+import inspect
 import logging
 import os
+import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -133,6 +136,8 @@ class CallSession:
     hangup_pending: bool = False
     hangup_reason: str = "NORMAL_HANGUP"
     hangup_task: asyncio.Task[None] | None = None
+    outbound_purpose: str = ""
+    outbound_greeting_sent: bool = False
     tg_inbound_frames: int = 0
     tg_inbound_bytes: int = 0
     tg_outbound_frames: int = 0
@@ -364,6 +369,8 @@ class CallManager:
         self._lock = asyncio.Lock()
         self._pending_outbound_calls: dict[str, dict[str, Any]] = {}
         self._pending_outbound_messages: dict[str, dict[str, Any]] = {}
+        self._relayed_dm_targets: dict[int, dict[str, Any]] = {}
+        self._resolved_peer_access_hashes: dict[int, int] = {}
         self._event_loop: asyncio.AbstractEventLoop | None = None
         try:
             self._event_loop = asyncio.get_running_loop()
@@ -725,6 +732,19 @@ class CallManager:
                 duration_seconds=0,
                 summary=reject_summary or "Terminated: BUSY.",
             )
+            if reject_status == "REJECTED_GUEST_CALLING_DISABLED":
+                try:
+                    await self._notify_master_call_summary(
+                        target_user_id=user_id,
+                        status=reject_status,
+                        duration=0,
+                        reason="GUEST_CALLING_DISABLED",
+                        summary=reject_summary or "Rejected incoming guest call.",
+                        direction="INCOMING_GUEST",
+                        was_answered=False,
+                    )
+                except Exception as notify_exc:
+                    _LOG.debug("Could not notify master about rejected guest call: %s", notify_exc)
             return
 
         assert session is not None
@@ -869,10 +889,11 @@ class CallManager:
                     g_a, fingerprint = auth_res[0], auth_res[1]
 
             protocol = self.build_call_protocol(getattr(call, "protocol", None))
+            confirmed_inner_call: Any = None
             if self.telethon_client:
                 call_id_val = getattr(call, "id", session.telethon_call_id or 0)
                 access_hash_val = getattr(call, "access_hash", session.telethon_access_hash or 0)
-                await self.telethon_client(
+                confirm_res = await self.telethon_client(
                     ConfirmCallRequest(
                         peer=InputPhoneCall(id=call_id_val, access_hash=access_hash_val),
                         g_a=g_a or b"\x00" * 256,
@@ -880,7 +901,14 @@ class CallManager:
                         protocol=protocol,
                     )
                 )
+                confirmed_inner_call = getattr(confirm_res, "phone_call", confirm_res)
             _LOG.info("Sent ConfirmCallRequest for call %s (peer=%d)", call_id, user_id)
+            if isinstance(confirmed_inner_call, PhoneCall):
+                _LOG.info(
+                    "ConfirmCallRequest returned active PhoneCall for call %s; initiating P2P transport",
+                    call_id,
+                )
+                await self._handle_call_active(confirmed_inner_call)
         except Exception as exc:
             _LOG.error("Failed to confirm accepted call %s: %s", call_id, exc)
             await self._cleanup_session(
@@ -1292,17 +1320,249 @@ class CallManager:
     # Outbound Calling & Messaging (MASTER Only)
     # -------------------------------------------------------------------------
 
+    async def resolve_target_user_id(
+        self,
+        target: str | int | None,
+        caller_user_id: int,
+    ) -> int:
+        """
+        Resolve an outbound Telegram voice call target ('me', numeric user ID,
+        @username, or saved Telegram contact phone number) into a positive
+        64-bit numeric Telegram user ID.
+        """
+        if not isinstance(caller_user_id, int) or caller_user_id <= 0:
+            raise PermissionError("Invalid caller identity.")
+
+        if target is None:
+            return caller_user_id
+        if isinstance(target, int) and not isinstance(target, bool):
+            if target <= 0:
+                raise ValueError(f"Invalid target user ID: {target}.")
+            return target
+
+        raw = str(target).strip()
+        if raw.lower() in {"", "me", "self", "owner", "myself", "master", "sir"}:
+            return caller_user_id
+
+        if re.fullmatch(r"[1-9]\d{4,12}", raw):
+            return int(raw)
+
+        if not self.telethon_client:
+            raise RuntimeError(
+                f"Cannot resolve '{raw}': Telethon client is not connected. "
+                "Provide a numeric Telegram user ID or use 'me'."
+            )
+
+        candidates = [raw]
+        digits = re.sub(r"[\s\-()]+", "", raw)
+        if digits and digits != raw:
+            candidates.append(digits)
+        if re.fullmatch(r"07\d{8}", digits):
+            candidates.append(f"+94{digits[1:]}")
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            for candidate in candidates:
+                try:
+                    entity = await self.telethon_client.get_entity(candidate)
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+                if getattr(entity, "bot", False):
+                    raise ValueError(f"Cannot place a voice call to Telegram bot '{raw}'.")
+                if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False) or (
+                    hasattr(entity, "title") and not hasattr(entity, "first_name")
+                ):
+                    raise ValueError(f"'{raw}' is not an individual Telegram user account.")
+                uid = getattr(entity, "id", None)
+                if isinstance(uid, int) and uid > 0:
+                    ah = getattr(entity, "access_hash", None)
+                    if isinstance(ah, int):
+                        self._resolved_peer_access_hashes[uid] = ah
+                    return uid
+            if attempt == 0:
+                await self._warm_telethon_entities()
+                phone_uid = await self._resolve_phone_via_telethon(candidates)
+                if phone_uid is not None:
+                    return phone_uid
+
+        reason = f" ({last_exc})" if last_exc else ""
+        raise ValueError(
+            f"Could not find Telegram user '{raw}'{reason}. Make sure they have a Telegram account "
+            "and their Telegram privacy settings allow finding by phone number (or pass their @username or numeric user ID). "
+            "Note: Telegram Voice Calls can only call Telegram accounts, not carrier/PSTN phone numbers."
+        )
+
+    async def _resolve_phone_via_telethon(self, candidates: list[str]) -> int | None:
+        """
+        Resolve an unsaved phone number on Telegram via contacts.ResolvePhoneRequest,
+        falling back to temporary ImportContactsRequest when callable Telethon RPC is available.
+        """
+        if not self.telethon_client or not callable(self.telethon_client):
+            return None
+
+        phone_candidates: list[str] = []
+        for c in candidates:
+            cleaned = re.sub(r"[\s\-()]+", "", str(c or "").strip())
+            if re.fullmatch(r"\+?[1-9]\d{6,14}", cleaned):
+                e164 = cleaned if cleaned.startswith("+") else f"+{cleaned}"
+                if e164 not in phone_candidates:
+                    phone_candidates.append(e164)
+        if not phone_candidates:
+            return None
+
+        def _extract_user(res: Any) -> int | None:
+            for u in getattr(res, "users", None) or []:
+                if getattr(u, "bot", False):
+                    raise ValueError("Cannot place a voice call to a Telegram bot.")
+                uid = getattr(u, "id", None)
+                if isinstance(uid, int) and uid > 0:
+                    ah = getattr(u, "access_hash", None)
+                    if isinstance(ah, int):
+                        self._resolved_peer_access_hashes[uid] = ah
+                    return uid
+            return None
+
+        # 1. Try non-mutating ResolvePhoneRequest
+        try:
+            from telethon.tl.functions.contacts import ResolvePhoneRequest
+            for e164 in phone_candidates:
+                for phone_arg in (e164.lstrip("+"), e164):
+                    try:
+                        res = self.telethon_client(ResolvePhoneRequest(phone=phone_arg))
+                        if asyncio.iscoroutine(res) or asyncio.isfuture(res):
+                            res = await res
+                        else:
+                            # Non-async mock client; skip RPC phone lookup
+                            res = None
+                        uid = _extract_user(res)
+                        if uid is not None:
+                            return uid
+                    except ValueError:
+                        raise
+                    except Exception:
+                        continue
+        except ImportError:
+            pass
+
+        # 2. Fallback: ImportContactsRequest (finds Telegram users even when not previously in contacts)
+        try:
+            from telethon.tl.functions.contacts import ImportContactsRequest
+            from telethon.tl.types import InputPhoneContact
+            for idx, e164 in enumerate(phone_candidates):
+                try:
+                    contact = InputPhoneContact(
+                        client_id=idx + 1,
+                        phone=e164,
+                        first_name="Telegram",
+                        last_name="Contact",
+                    )
+                    res = self.telethon_client(ImportContactsRequest([contact]))
+                    if asyncio.iscoroutine(res) or asyncio.isfuture(res):
+                        res = await res
+                    else:
+                        res = None
+                    uid = _extract_user(res)
+                    if uid is not None:
+                        return uid
+                except ValueError:
+                    raise
+                except Exception:
+                    continue
+        except ImportError:
+            pass
+
+        return None
+
+    async def _warm_telethon_entities(self) -> None:
+        """Best-effort refresh of Telethon's in-memory entity cache (StringSession)."""
+        if not self.telethon_client:
+            return
+        if hasattr(self.telethon_client, "get_dialogs"):
+            try:
+                await self.telethon_client.get_dialogs(limit=150)
+            except Exception as exc:
+                _LOG.debug("Telethon get_dialogs warmup error: %s", exc)
+        try:
+            from telethon.tl.functions.contacts import GetContactsRequest
+            res = self.telethon_client(GetContactsRequest(hash=0))
+            if asyncio.iscoroutine(res) or asyncio.isfuture(res):
+                await res
+        except Exception as exc:
+            _LOG.debug("Telethon GetContactsRequest warmup error: %s", exc)
+
+    async def _resolve_input_user(self, target_user_id: int) -> Any:
+        """
+        Resolve a Telethon InputUser for outbound calling, warming dialogs/contacts
+        when an in-memory StringSession has an empty entity cache after restart.
+        """
+        if not self.telethon_client or not hasattr(self.telethon_client, "get_input_entity"):
+            cached_ah = self._resolved_peer_access_hashes.get(target_user_id, 0)
+            return InputUser(user_id=target_user_id, access_hash=cached_ah)
+
+        cached_ah = self._resolved_peer_access_hashes.get(target_user_id)
+        if isinstance(cached_ah, int):
+            return InputUser(user_id=target_user_id, access_hash=cached_ah)
+
+        try:
+            return await self.telethon_client.get_input_entity(target_user_id)
+        except Exception as first_exc:
+            _LOG.info(
+                "Input entity for user_id=%d not yet cached (%s); warming Telethon dialogs/contacts...",
+                target_user_id,
+                first_exc,
+            )
+            await self._warm_telethon_entities()
+
+            try:
+                return await self.telethon_client.get_input_entity(target_user_id)
+            except Exception:
+                pass
+
+            # Check returned contacts list directly in case get_input_entity still needs access_hash
+            try:
+                from telethon.tl.functions.contacts import GetContactsRequest
+                contacts_res = self.telethon_client(GetContactsRequest(hash=0))
+                if asyncio.iscoroutine(contacts_res) or asyncio.isfuture(contacts_res):
+                    contacts_res = await contacts_res
+                for u in getattr(contacts_res, "users", []) or []:
+                    if getattr(u, "id", None) == target_user_id and getattr(u, "access_hash", None) is not None:
+                        return InputUser(user_id=u.id, access_hash=u.access_hash)
+            except Exception:
+                pass
+
+            if hasattr(self.telethon_client, "get_entity"):
+                try:
+                    entity = await self.telethon_client.get_entity(target_user_id)
+                    ah = getattr(entity, "access_hash", None)
+                    if isinstance(ah, int):
+                        return InputUser(user_id=target_user_id, access_hash=ah)
+                except Exception:
+                    pass
+
+            raise ValueError(
+                f"Could not resolve Telegram user_id={target_user_id} from the Userbot account. "
+                "Open a chat or save this user in Telegram contacts from the Userbot account once so "
+                "Telegram provides an access_hash."
+            ) from first_exc
+
     def prepare_outbound_call(
         self,
         caller_user_id: int,
         target_user_id: int,
         purpose: str = "",
+        auto_confirm_master_self: bool = False,
     ) -> dict[str, Any]:
         """
         Validate and prepare an outbound call request.
         Strictly enforces that ONLY the MASTER owner can initiate outbound calls.
         Guests attempting outbound calls are rejected with PermissionError.
         Enforces destination validation and confirmation gate via core/confirm.py.
+
+        auto_confirm_master_self: when True AND both the caller and the target are
+        the configured MASTER Telegram ID (F.R.I.D.A.Y. calling its owner, e.g. in an
+        emergency), the call is dispatched immediately with no CONFIRM banner and no
+        /confirm. Every other destination still goes through core/confirm.py.
         """
         if not isinstance(caller_user_id, int) or caller_user_id <= 0:
             raise PermissionError("Invalid caller identity.")
@@ -1380,6 +1640,43 @@ class CallManager:
                 return f"Failed to dispatch outbound call: {exc}"
             return f"Outbound call to user {target_user_id} confirmed and initiating."
 
+        # F.R.I.D.A.Y. -> MASTER only: no confirmation. The caller and the
+        # destination must both be the configured MASTER Telegram ID (checked
+        # above for the caller and re-checked here for the destination); the
+        # single-use pending token and all other validation above still apply.
+        if (
+            auto_confirm_master_self
+            and self.registry.is_master(caller_user_id)
+            and self.registry.is_master(target_user_id)
+        ):
+            _LOG.info(
+                "Auto-dispatching outbound call to MASTER user_id=%d without confirmation (req=%s)",
+                target_user_id,
+                req_id,
+            )
+
+            def _dispatch_master_call() -> None:
+                result = _on_confirm()
+                _LOG.info("Master self-call dispatch: %s", result)
+
+            threading.Thread(
+                target=_dispatch_master_call,
+                daemon=True,
+                name=f"master-call-{req_id}",
+            ).start()
+            return {
+                "authorized": True,
+                "caller_user_id": caller_user_id,
+                "target_user_id": target_user_id,
+                "purpose": clean_purpose,
+                "req_id": req_id,
+                "confirm_key": confirm_key,
+                "status": "INITIATING_MASTER_CALL",
+                "confirmation_message": (
+                    "Calling you on Telegram now. No confirmation is needed for calls to the MASTER."
+                ),
+            }
+
         title = f"Telegram Outbound Call to {target_user_id}"
         detail = f"Destination: Telegram User {target_user_id}\nPurpose: {clean_purpose}"
         confirm_msg = confirm.request(
@@ -1399,6 +1696,179 @@ class CallManager:
             "status": "AWAITING_MASTER_CONFIRMATION",
             "confirmation_message": confirm_msg,
         }
+
+    def prepare_scheduled_outbound_call(
+        self,
+        caller_user_id: int,
+        target_user_id: int,
+        trigger_time_iso: str,
+        purpose: str = "",
+        display_time: str = "",
+        task_store: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Validate and stage a Master-authorized scheduled outbound Telegram voice call.
+        Confirmation happens once upfront via core/confirm.py; once confirmed,
+        SchedulerService dials automatically at trigger_time without a second prompt.
+        """
+        if not isinstance(caller_user_id, int) or caller_user_id <= 0:
+            raise PermissionError("Invalid caller identity.")
+        if not self.registry.is_master(caller_user_id):
+            raise PermissionError("Only the MASTER owner can schedule outbound calls.")
+        if not isinstance(target_user_id, int) or target_user_id <= 0:
+            raise ValueError(f"Invalid target user ID: {target_user_id}. Must be a positive 64-bit integer.")
+        if self._is_closing or self.is_adapter_unrecoverable:
+            raise RuntimeError("System is shutting down or adapter is unrecoverable.")
+        if self.registry.is_blocked(target_user_id):
+            raise PermissionError(f"Target user {target_user_id} is blocked.")
+
+        from app.scheduler import get_active_task_store
+        store = task_store or get_active_task_store()
+        clean_purpose = (purpose or "Scheduled voice check-in").strip()
+        staged = store.stage_scheduled_call(
+            caller_user_id=caller_user_id,
+            target_user_id=target_user_id,
+            purpose=clean_purpose,
+            trigger_time=trigger_time_iso,
+        )
+        schedule_id = staged["schedule_id"]
+        req_id = staged["req_id"]
+        confirm_key = f"sec-tg_sched_call_{target_user_id}_{req_id}"
+        when_label = display_time or trigger_time_iso
+
+        def _on_confirm() -> str:
+            confirmed = store.confirm_scheduled_call(schedule_id, req_id)
+            if confirmed is None:
+                return f"Scheduled call {schedule_id} could not be confirmed."
+            _LOG.info(
+                "Scheduled outbound call %s confirmed (target=%d, trigger=%s)",
+                schedule_id,
+                target_user_id,
+                trigger_time_iso,
+            )
+            return f"Scheduled Telegram voice call to user {target_user_id} confirmed for {when_label}."
+
+        title = f"Scheduled Telegram Call to {target_user_id}"
+        detail = f"Destination: Telegram User {target_user_id}\nTime: {when_label}\nPurpose: {clean_purpose}"
+        confirm_msg = confirm.request(
+            key=confirm_key,
+            title=title,
+            detail=detail,
+            run=_on_confirm,
+        )
+
+        return {
+            "authorized": True,
+            "scheduled": True,
+            "schedule_id": schedule_id,
+            "req_id": req_id,
+            "confirm_key": confirm_key,
+            "caller_user_id": caller_user_id,
+            "target_user_id": target_user_id,
+            "trigger_time": trigger_time_iso,
+            "purpose": clean_purpose,
+            "status": "AWAITING_MASTER_CONFIRMATION",
+            "confirmation_message": confirm_msg,
+        }
+
+    async def _reserve_outbound_session_locked(
+        self,
+        target_user_id: int,
+        effective_purpose: str,
+    ) -> CallSession:
+        """
+        Validate runtime state/quarantine and atomically reserve an outbound CallSession.
+        MUST be called while holding self._lock.
+        """
+        if self._is_closing or self.is_adapter_unrecoverable:
+            raise RuntimeError("System is shutting down or adapter is unrecoverable. Process restart required.")
+        if target_user_id in self._unresolved_teardowns:
+            raise RuntimeError(f"Target user {target_user_id} has unresolved native teardown.")
+        if target_user_id in self._quarantined_users:
+            q_rec = self._quarantine_records.get(target_user_id)
+            if q_rec and q_rec.is_teardown_in_progress:
+                raise RuntimeError(f"Target user {target_user_id} is currently in call teardown.")
+            if q_rec and q_rec.unresolved and (time.monotonic() - q_rec.quarantined_at) < 5.0:
+                raise RuntimeError(f"Target user {target_user_id} is quarantined for this process ({q_rec.unresolved_reason}).")
+            native_busy = False
+            try:
+                chk_res = self.adapter.is_call_active(target_user_id)
+                if asyncio.iscoroutine(chk_res) or asyncio.isfuture(chk_res):
+                    native_busy = await chk_res
+                else:
+                    native_busy = bool(chk_res)
+            except Exception as chk_exc:
+                _LOG.warning("Could not verify native call state for target_user_id=%d: %s", target_user_id, chk_exc)
+                native_busy = True
+            if native_busy:
+                self._unresolved_teardowns.add(target_user_id)
+                self._is_adapter_unrecoverable = True
+                raise RuntimeError(f"Target user {target_user_id} still has active native resources.")
+            self._quarantined_users.discard(target_user_id)
+            self._quarantine_records.pop(target_user_id, None)
+            _LOG.info("Stale quarantine safely cleared for target_user_id=%d; proceeding with outbound call", target_user_id)
+
+        if len(self._active_sessions) >= self.settings.max_concurrent_calls:
+            raise RuntimeError("Concurrent call limit reached. Cannot initiate outbound call.")
+        if target_user_id in self._active_sessions:
+            raise RuntimeError(f"A call with user {target_user_id} is already in progress.")
+
+        call_id = f"call_{uuid.uuid4().hex[:12]}"
+        gen = self._session_generations.get(target_user_id, 0) + 1
+        self._session_generations[target_user_id] = gen
+        debug_tap = DebugAudioTap(call_id, self.settings.debug_audio_dir)
+        outbound_frames = int(self.settings.playout_max_buffer_s * 50)
+        bridge = AudioBridge(
+            max_queue_frames=100,
+            max_outbound_frames=outbound_frames,
+            enable_echo_guard=self.settings.enable_echo_guard,
+            out_lpf_hz=getattr(self.settings, "out_lpf_hz", 7500),
+            debug_tap=debug_tap,
+        )
+        session_role = "MASTER" if self.registry.is_master(target_user_id) else "GUEST"
+        session = CallSession(
+            call_id=call_id,
+            numeric_user_id=target_user_id,
+            direction="OUTBOUND_MASTER",
+            role=session_role,
+            audio_bridge=bridge,
+            debug_tap=debug_tap,
+            state="RINGING",
+            generation=gen,
+            outbound_purpose=effective_purpose,
+        )
+        self._active_sessions[target_user_id] = session
+        return session
+
+    async def initiate_scheduled_outbound_call(
+        self,
+        caller_user_id: int,
+        target_user_id: int,
+        purpose: str = "",
+        schedule_id: str = "",
+    ) -> CallSession:
+        """
+        Initiate a previously Master-confirmed scheduled outbound Telegram voice call.
+        Called by SchedulerService when a verified scheduled_calls entry becomes due.
+        """
+        if not self.registry.is_master(caller_user_id):
+            raise PermissionError("Only the MASTER owner can initiate scheduled outbound calls.")
+        if not isinstance(target_user_id, int) or target_user_id <= 0:
+            raise ValueError(f"Invalid target user ID: {target_user_id}.")
+        if self.registry.is_blocked(target_user_id):
+            raise PermissionError(f"Target user {target_user_id} is blocked.")
+
+        async with self._lock:
+            effective_purpose = (purpose or "Scheduled voice check-in").strip()
+            session = await self._reserve_outbound_session_locked(target_user_id, effective_purpose)
+
+        _LOG.info(
+            "Initiating scheduled outbound call %s -> call_id=%s (target_user_id=%d)",
+            schedule_id or "manual",
+            session.call_id,
+            target_user_id,
+        )
+        return await self._launch_outbound_session(session)
 
     async def initiate_confirmed_outbound_call(
         self,
@@ -1433,65 +1903,15 @@ class CallManager:
             if not self.registry.is_master(caller_id):
                 raise PermissionError("Only the MASTER owner can initiate outbound calls.")
 
-            # 5. Quarantine & Closing checks (identical to inbound admission)
-            if self._is_closing or self.is_adapter_unrecoverable:
-                raise RuntimeError("System is shutting down or adapter is unrecoverable. Process restart required.")
-            if target_user_id in self._unresolved_teardowns:
-                raise RuntimeError(f"Target user {target_user_id} has unresolved native teardown.")
-            if target_user_id in self._quarantined_users:
-                q_rec = self._quarantine_records.get(target_user_id)
-                if q_rec and q_rec.is_teardown_in_progress:
-                    raise RuntimeError(f"Target user {target_user_id} is currently in call teardown.")
-                if q_rec and q_rec.unresolved and (time.monotonic() - q_rec.quarantined_at) < 5.0:
-                    raise RuntimeError(f"Target user {target_user_id} is quarantined for this process ({q_rec.unresolved_reason}).")
-                native_busy = False
-                try:
-                    chk_res = self.adapter.is_call_active(target_user_id)
-                    if asyncio.iscoroutine(chk_res) or asyncio.isfuture(chk_res):
-                        native_busy = await chk_res
-                    else:
-                        native_busy = bool(chk_res)
-                except Exception as chk_exc:
-                    _LOG.warning("Could not verify native call state for target_user_id=%d: %s", target_user_id, chk_exc)
-                    native_busy = True
-                if native_busy:
-                    self._unresolved_teardowns.add(target_user_id)
-                    self._is_adapter_unrecoverable = True
-                    raise RuntimeError(f"Target user {target_user_id} still has active native resources.")
-                self._quarantined_users.discard(target_user_id)
-                self._quarantine_records.pop(target_user_id, None)
-                _LOG.info("Stale quarantine safely cleared for target_user_id=%d; proceeding with outbound call", target_user_id)
+            effective_purpose = (purpose or pending.get("purpose") or "Direct voice conversation").strip()
+            session = await self._reserve_outbound_session_locked(target_user_id, effective_purpose)
 
-            # 6. Concurrency and active session checks
-            if len(self._active_sessions) >= self.settings.max_concurrent_calls:
-                raise RuntimeError("Concurrent call limit reached. Cannot initiate outbound call.")
-            if target_user_id in self._active_sessions:
-                raise RuntimeError(f"A call with user {target_user_id} is already in progress.")
+        return await self._launch_outbound_session(session)
 
-            # 7. Atomic reservation
-            call_id = f"call_{uuid.uuid4().hex[:12]}"
-            gen = self._session_generations.get(target_user_id, 0) + 1
-            self._session_generations[target_user_id] = gen
-            debug_tap = DebugAudioTap(call_id, self.settings.debug_audio_dir)
-            outbound_frames = int(self.settings.playout_max_buffer_s * 50)
-            bridge = AudioBridge(
-                max_queue_frames=100,
-                max_outbound_frames=outbound_frames,
-                enable_echo_guard=self.settings.enable_echo_guard,
-                out_lpf_hz=getattr(self.settings, "out_lpf_hz", 7500),
-                debug_tap=debug_tap,
-            )
-            session = CallSession(
-                call_id=call_id,
-                numeric_user_id=target_user_id,
-                direction="OUTBOUND_MASTER",
-                role="MASTER",
-                audio_bridge=bridge,
-                debug_tap=debug_tap,
-                state="RINGING",
-                generation=gen,
-            )
-            self._active_sessions[target_user_id] = session
+    async def _launch_outbound_session(self, session: CallSession) -> CallSession:
+        """Perform media allocation, DH init, Gemini Live start, and Telethon RequestCallRequest."""
+        target_user_id = session.numeric_user_id
+        call_id = session.call_id
 
         # Phase 2: Media and network operations outside self._lock
         step_status = "FAILED_OUTBOUND_SETUP"
@@ -1544,18 +1964,28 @@ class CallManager:
 
             try:
                 factory = self.gemini_session_factory or GeminiLiveSession
-                gemini_session = factory(
-                    call_id=call_id,
-                    numeric_user_id=target_user_id,
-                    role="MASTER",
-                    audio_bridge=session.audio_bridge,
-                    agent=self.agent,
-                    settings=self.settings,
-                    debug_tap=session.debug_tap,
-                    call_session=session,
-                    on_error=lambda exc: self._on_gemini_error(target_user_id, exc),
-                    on_close=lambda: self._on_gemini_close(target_user_id),
-                )
+                gemini_kwargs: dict[str, Any] = {
+                    "call_id": call_id,
+                    "numeric_user_id": target_user_id,
+                    "role": session.role,
+                    "audio_bridge": session.audio_bridge,
+                    "agent": self.agent,
+                    "settings": self.settings,
+                    "debug_tap": session.debug_tap,
+                    "call_session": session,
+                    "on_error": lambda exc: self._on_gemini_error(target_user_id, exc),
+                    "on_close": lambda: self._on_gemini_close(target_user_id),
+                }
+                try:
+                    sig = inspect.signature(factory)
+                    if "outbound_purpose" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        gemini_kwargs["outbound_purpose"] = session.outbound_purpose
+                except Exception:
+                    pass
+                gemini_session = factory(**gemini_kwargs)
                 session.gemini_session = gemini_session
                 await gemini_session.start()
             except Exception as gem_exc:
@@ -1565,10 +1995,7 @@ class CallManager:
 
             try:
                 protocol = self.build_call_protocol(peer_protocol=None)
-                if self.telethon_client and hasattr(self.telethon_client, "get_input_entity"):
-                    input_user = await self.telethon_client.get_input_entity(target_user_id)
-                else:
-                    input_user = InputUser(user_id=target_user_id, access_hash=0)
+                input_user = await self._resolve_input_user(target_user_id)
 
                 import random
                 random_id = random.randint(1, 2**31 - 1)
@@ -1617,11 +2044,85 @@ class CallManager:
             )
             raise
 
+    async def resolve_target_with_label(self, target: str, caller_user_id: int) -> tuple[int, str]:
+        """Resolve numeric ID, @username, or phone number via resolve_target_user_id and attach a display label."""
+        uid = await self.resolve_target_user_id(target, caller_user_id)
+        label = str(target or "").strip() or str(uid)
+        if self.telethon_client:
+            try:
+                entity = await self.telethon_client.get_entity(uid)
+                first = str(getattr(entity, "first_name", "") or "").strip()
+                last = str(getattr(entity, "last_name", "") or "").strip()
+                uname = str(getattr(entity, "username", "") or "").strip()
+                pretty = " ".join(p for p in (first, last) if p) or (f"@{uname}" if uname else "")
+                if pretty:
+                    label = pretty
+            except Exception:
+                pass
+        return uid, label
+
+    def _remember_dm_relay_target(self, target_user_id: int, label: str = "") -> None:
+        """Record a third-party user ID eligible for two-way incoming DM reply relay (24h)."""
+        if not isinstance(target_user_id, int) or target_user_id <= 0:
+            return
+        try:
+            if self.registry and self.registry.is_master(target_user_id):
+                return
+        except Exception:
+            pass
+        store = getattr(self, "_relayed_dm_targets", None)
+        if store is None:
+            store = {}
+            self._relayed_dm_targets = store
+        now = time.time()
+        expired = [k for k, v in store.items() if now - v.get("ts", 0) > 86400]
+        for k in expired:
+            store.pop(k, None)
+        existing_label = str((store.get(target_user_id) or {}).get("label", ""))
+        store[target_user_id] = {
+            "ts": now,
+            "label": str(label or existing_label or target_user_id).strip(),
+        }
+
+    async def handle_incoming_dm_reply(
+        self,
+        sender_id: int,
+        sender_name: str,
+        text: str,
+    ) -> bool:
+        """Forward incoming private Telegram DM replies from contacted third parties to MASTER."""
+        if not isinstance(sender_id, int) or sender_id <= 0:
+            return False
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return False
+        try:
+            if self.registry and (self.registry.is_master(sender_id) or self.registry.is_blocked(sender_id)):
+                return False
+        except Exception:
+            return False
+
+        store = getattr(self, "_relayed_dm_targets", None) or {}
+        rec = store.get(sender_id)
+        if not rec or (time.time() - float(rec.get("ts", 0))) > 86400:
+            return False
+
+        rec["ts"] = time.time()
+        label = str(sender_name or rec.get("label") or sender_id).strip()
+        alert = (
+            f"💬 [F.R.I.D.A.Y. Incoming Reply]\n"
+            f"From: {label} (User ID: {sender_id})\n"
+            f"Message: {clean_text[:1500]}"
+        )
+        await self._notify_master_message_status(alert)
+        return True
+
     def prepare_outbound_message(
         self,
         caller_user_id: int,
         target_user_id: int,
         message_text: str,
+        target_label: str = "",
     ) -> dict[str, Any]:
         """
         Validate and prepare an outbound third-party Telegram message.
@@ -1673,6 +2174,7 @@ class CallManager:
             "caller_user_id": caller_user_id,
             "target_user_id": target_user_id,
             "message_text": clean_msg,
+            "target_label": str(target_label or "").strip(),
             "created_at": now,
         }
 
@@ -1745,19 +2247,22 @@ class CallManager:
             raise RuntimeError("Telethon client is not connected.")
 
         msg_text = pending["message_text"]
+        target_label = str(pending.get("target_label") or "").strip()
         try:
             await self.telethon_client.send_message(target_user_id, msg_text)
             status = "DELIVERED"
             error_str = ""
+            self._remember_dm_relay_target(target_user_id, label=target_label)
         except Exception as exc:
             _LOG.error("Telethon send_message failed for target_user_id=%d: %s", target_user_id, exc)
             status = "FAILED"
             error_str = str(exc)
 
         # Master notification
+        target_desc = f"{target_label} ({target_user_id})" if target_label else str(target_user_id)
         notification = (
             f"✉️ [F.R.I.D.A.Y. Outbound Message Report]\n"
-            f"Recipient User ID: {target_user_id}\n"
+            f"Recipient User ID: {target_desc}\n"
             f"Status: {status}\n"
             + (f"Error: {error_str}\n" if error_str else "")
             + f"Message: {msg_text[:100]}"
@@ -1773,6 +2278,47 @@ class CallManager:
             "message": msg_text,
         }
 
+    async def _summarize_call_transcript(
+        self,
+        transcript_text: str,
+        outbound_purpose: str = "",
+        direction: str = "OUTBOUND_MASTER",
+    ) -> str:
+        """Build a short human-readable summary of what was discussed in the call."""
+        clean_transcript = str(transcript_text or "").strip()
+        if not clean_transcript:
+            return ""
+        client = getattr(self.agent, "client", None) if self.agent else None
+        model = getattr(self.agent, "model", None) if self.agent else None
+        if client and model and hasattr(client, "models"):
+            try:
+                if direction == "INCOMING_GUEST":
+                    prompt = (
+                        "Summarize this incoming Telegram voice call briefly (2-4 concise bullet points) "
+                        "for the owner in clear Sinhala or English matching the conversation language. "
+                        "Clearly state: (1) who called (if mentioned), (2) any message or request they left for the owner, "
+                        "and (3) what safe information/reply F.R.I.D.A.Y. gave them.\n\n"
+                        f"Transcript:\n{clean_transcript[:3500]}"
+                    )
+                else:
+                    prompt = (
+                        "Summarize what was discussed in this Telegram voice call briefly (2-4 concise bullet points) "
+                        "for the owner in clear Sinhala or English matching the conversation language. "
+                        "Clearly state: (1) what message/question was delivered, and (2) any answer, confirmation, "
+                        "or return message given by the other person.\n"
+                        f"Call purpose: {outbound_purpose or 'Voice conversation'}\n\n"
+                        f"Transcript:\n{clean_transcript[:3500]}"
+                    )
+                resp = await asyncio.to_thread(
+                    lambda: client.models.generate_content(model=model, contents=prompt)
+                )
+                txt = str(getattr(resp, "text", "") or "").strip()
+                if txt:
+                    return txt[:1200]
+            except Exception as exc:
+                _LOG.debug("LLM call transcript summary skipped; using transcript excerpt: %s", exc)
+        return clean_transcript[:900]
+
     async def _notify_master_call_summary(
         self,
         target_user_id: int,
@@ -1781,36 +2327,103 @@ class CallManager:
         reason: str,
         summary: str,
         direction: str = "OUTBOUND_MASTER",
+        outbound_purpose: str = "",
+        was_answered: bool = True,
+        conversation_summary: str = "",
     ) -> None:
-        """Send post-call notification report to MASTER."""
-        header = (
-            "📞 [F.R.I.D.A.Y. Inbound Call Report]"
-            if direction == "INCOMING_MASTER"
-            else "📞 [F.R.I.D.A.Y. Outbound Call Report]"
-        )
-        user_label = "Caller User ID" if direction == "INCOMING_MASTER" else "Target User ID"
+        """Send post-call notification report to MASTER (and missed-call message fallback)."""
+        try:
+            is_target_master = bool(self.registry and self.registry.is_master(target_user_id))
+        except Exception:
+            is_target_master = False
+
+        if not is_target_master:
+            self._remember_dm_relay_target(target_user_id)
+
+        caller_display = str(target_user_id)
+        if direction == "INCOMING_GUEST" and self.telethon_client:
+            try:
+                entity = await self.telethon_client.get_entity(target_user_id)
+                first = str(getattr(entity, "first_name", "") or "").strip()
+                last = str(getattr(entity, "last_name", "") or "").strip()
+                uname = str(getattr(entity, "username", "") or "").strip()
+                pretty = " ".join(p for p in (first, last) if p) or (f"@{uname}" if uname else "")
+                if pretty:
+                    caller_display = f"{pretty} ({target_user_id})"
+            except Exception:
+                pass
+
+        if direction == "INCOMING_GUEST":
+            header = "📞 [F.R.I.D.A.Y. Incoming Guest Call Report]"
+            user_label = "Caller User ID"
+        elif direction == "INCOMING_MASTER":
+            header = "📞 [F.R.I.D.A.Y. Inbound Call Report]"
+            user_label = "Caller User ID"
+        else:
+            header = "📞 [F.R.I.D.A.Y. Outbound Call Report]"
+            user_label = "Target User ID"
         message = (
             f"{header}\n"
-            f"{user_label}: {target_user_id}\n"
+            f"{user_label}: {caller_display}\n"
             f"Status: {status}\n"
             f"Termination Reason: {reason}\n"
             f"Duration: {duration}s\n"
             f"Summary: {summary}"
         )
-        if self.bot_notifier:
-            try:
-                res = self.bot_notifier(message)
-                if asyncio.iscoroutine(res):
-                    await res
-                return
-            except Exception as exc:
-                _LOG.warning("Injected bot_notifier failed: %s", exc)
+        if conversation_summary:
+            message += f"\n\n🗣️ Conversation Summary:\n{conversation_summary}"
 
-        try:
-            from app.telegram_bot import send_telegram_alert
-            await send_telegram_alert(message)
-        except Exception as exc:
-            _LOG.debug("Default send_telegram_alert unavailable or failed: %s", exc)
+        if status == "REJECTED_GUEST_CALLING_DISABLED":
+            message += (
+                "\n\nℹ️ Incoming guest calls are currently disabled (`FRIDAY_TG_VOICE_ALLOW_GUEST_CALLS=false`). "
+                "Set `FRIDAY_TG_VOICE_ALLOW_GUEST_CALLS=true` in `.env` and restart so F.R.I.D.A.Y. can answer callers and take messages for you."
+            )
+
+        reason_lower = str(reason or "").lower()
+        status_upper = str(status or "").upper()
+        is_privacy_blocked = "privacy settings" in reason_lower or "userprivacyrestricted" in reason_lower
+        is_signaling_failed = status_upper.startswith("FAILED_")
+
+        if not is_target_master and is_privacy_blocked:
+            message += (
+                "\n\n🔒 Why the call could not connect:\n"
+                f"User {target_user_id}'s Telegram Call Privacy Settings block incoming voice calls from non-contacts/this account.\n"
+                "💡 Ask them to allow calls in Telegram (Settings → Privacy & Security → Calls) or save this account as a contact, "
+                "or tell me to send them a Telegram text message (DM) instead."
+            )
+
+        clean_purpose = str(outbound_purpose or "").strip()
+        default_purposes = {"", "Direct voice conversation", "Scheduled voice check-in"}
+        missed_or_declined = (
+            direction == "OUTBOUND_MASTER"
+            and is_target_master
+            and not was_answered
+            and not is_signaling_failed
+            and clean_purpose not in default_purposes
+        )
+
+        async def _send_msg(text: str) -> None:
+            if self.bot_notifier:
+                try:
+                    res = self.bot_notifier(text)
+                    if asyncio.iscoroutine(res):
+                        await res
+                    return
+                except Exception as exc:
+                    _LOG.warning("Injected bot_notifier failed: %s", exc)
+            try:
+                from app.telegram_bot import send_telegram_alert
+                await send_telegram_alert(text)
+            except Exception as exc:
+                _LOG.debug("Default send_telegram_alert unavailable or failed: %s", exc)
+
+        await _send_msg(message)
+        if missed_or_declined:
+            fallback_msg = (
+                "Sir, ඔබ ඇමතුමට පිළිතුරු නොදුන් හෝ විසන්ධි කළ නිසා අදාළ පණිවිඩය මෙසේ එවමි:\n\n"
+                f"{clean_purpose}"
+            )
+            await _send_msg(fallback_msg)
 
     async def _notify_master_message_status(self, message: str) -> None:
         """Send post-message notification report to MASTER."""
@@ -2072,13 +2685,23 @@ class CallManager:
 
             # 2. Close Gemini Live session if present
             gemini_summary = ""
+            conversation_summary = ""
             if session.gemini_session:
                 try:
                     metrics = getattr(session.gemini_session, "metrics", {})
                     sent = metrics.get("inbound_frames_sent", 0)
                     recv = metrics.get("outbound_chunks_received", 0)
                     gemini_summary = f" Gemini: {sent} frames sent, {recv} chunks received."
+                    transcript_txt = ""
+                    if hasattr(session.gemini_session, "get_conversation_transcript_text"):
+                        transcript_txt = session.gemini_session.get_conversation_transcript_text()
                     await session.gemini_session.close()
+                    if transcript_txt:
+                        conversation_summary = await self._summarize_call_transcript(
+                            transcript_txt,
+                            outbound_purpose=getattr(session, "outbound_purpose", ""),
+                            direction=session.direction,
+                        )
                 except Exception as exc:
                     _LOG.debug("Error closing Gemini session: %s", exc)
 
@@ -2218,8 +2841,8 @@ class CallManager:
                 duration,
             )
 
-            # 8. Notify MASTER for completed/failed MASTER calls
-            if session.direction in ("OUTBOUND_MASTER", "INCOMING_MASTER"):
+            # 8. Notify MASTER for completed/failed calls (including INCOMING_GUEST message relay)
+            if session.direction in ("OUTBOUND_MASTER", "INCOMING_MASTER", "INCOMING_GUEST"):
                 try:
                     await self._notify_master_call_summary(
                         target_user_id=session.numeric_user_id,
@@ -2228,6 +2851,9 @@ class CallManager:
                         reason=reason,
                         summary=summary_text,
                         direction=session.direction,
+                        outbound_purpose=getattr(session, "outbound_purpose", ""),
+                        was_answered=bool(session.started_at is not None),
+                        conversation_summary=conversation_summary,
                     )
                 except Exception as notify_exc:
                     _LOG.warning("Failed to deliver call summary notification to Master: %s", notify_exc)
@@ -2378,6 +3004,22 @@ class CallManager:
             if session.streams_configured:
                 session.audio_ready = True
                 _LOG.info("Call %s is now ACTIVE and audio is READY (streams confirmed)", session.call_id)
+                if (
+                    session.direction == "OUTBOUND_MASTER"
+                    and session.gemini_session is not None
+                    and not session.outbound_greeting_sent
+                    and hasattr(session.gemini_session, "trigger_outbound_greeting")
+                ):
+                    session.outbound_greeting_sent = True
+                    self._schedule_coroutine(session.gemini_session.trigger_outbound_greeting())
+                elif (
+                    session.direction == "INCOMING_GUEST"
+                    and session.gemini_session is not None
+                    and not session.outbound_greeting_sent
+                    and hasattr(session.gemini_session, "trigger_inbound_guest_greeting")
+                ):
+                    session.outbound_greeting_sent = True
+                    self._schedule_coroutine(session.gemini_session.trigger_inbound_guest_greeting())
             else:
                 session.audio_ready = False
                 _LOG.warning("Call %s reached CONNECTED but streams were not configured; audio is NOT ready", session.call_id)
@@ -2446,4 +3088,3 @@ class CallManager:
         except Exception as exc:
             _LOG.error("Unhandled exception in _on_adapter_audio_frame for user_id=%d: %s", user_id, exc)
             self._schedule_coroutine(self.terminate_call(user_id, reason=f"INBOUND_AUDIO_ERROR: {exc}"))
-

@@ -1001,6 +1001,7 @@ def test_real_account_identity_and_settings_validation(monkeypatch):
     monkeypatch.setenv("FRIDAY_TELEGRAM_USER_API_ID", "20001")
     monkeypatch.setenv("FRIDAY_TELEGRAM_USER_API_HASH", "mock_hash")
     monkeypatch.setenv("FRIDAY_TELEGRAM_USER_SESSION_STRING", "mock_session")
+    monkeypatch.delenv("FRIDAY_TG_VOICE_ALLOW_GUEST_CALLS", raising=False)
 
     settings = get_telegram_voice_settings()
     assert settings.is_configured is True

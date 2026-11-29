@@ -12,6 +12,7 @@ from app.ambient_observer import (
     AmbientObserver,
     ObservationConsentRequired,
     ObservationRateLimited,
+    ObserverMode,
 )
 from app.main import app
 
@@ -109,6 +110,78 @@ class AmbientObserverUnitTests(unittest.TestCase):
                 "x" * (16_384 + 1),
                 now=161.0,
             )
+
+
+class AmbientObserverPhase2Tests(unittest.TestCase):
+    def setUp(self):
+        self.observer = AmbientObserver()
+
+    def test_default_mode_is_guardian_and_can_change(self):
+        self.assertEqual(self.observer.get_mode(), ObserverMode.GUARDIAN)
+        self.observer.set_mode(ObserverMode.PROACTIVE_ASSISTANT)
+        self.assertEqual(self.observer.get_mode(), ObserverMode.PROACTIVE_ASSISTANT)
+        self.observer.set_mode("learning")
+        self.assertEqual(self.observer.get_mode(), ObserverMode.LEARNING)
+        self.observer.set_mode("autonomous_development")
+        self.assertEqual(self.observer.get_mode(), ObserverMode.AUTONOMOUS_DEVELOPMENT)
+        with self.assertRaises(ValueError):
+            self.observer.set_mode("invalid_mode")
+
+    def test_granular_source_consent(self):
+        profile = "speaker-alpha"
+        self.assertFalse(self.observer.source_consent_status(profile, "collision_guard_telemetry"))
+        self.observer.set_source_consent(profile, "collision_guard_telemetry", True)
+        self.assertTrue(self.observer.consent_status(profile))
+        self.assertTrue(self.observer.source_consent_status(profile, "collision_guard_telemetry"))
+        self.assertFalse(self.observer.source_consent_status(profile, "digital_twin_simulation"))
+        self.observer.set_source_consent(profile, "collision_guard_telemetry", False)
+        self.assertFalse(self.observer.source_consent_status(profile, "collision_guard_telemetry"))
+
+    def test_observe_telemetry_requires_consent_and_source_consent(self):
+        profile = "speaker-beta"
+        with self.assertRaises(ObservationConsentRequired):
+            self.observer.observe_telemetry(profile, "evt-1", "collision_guard_telemetry", {"distance_cm": 5.0})
+
+        self.observer.set_consent(profile, True)
+        # set_consent only grants python_code_buffer by default
+        with self.assertRaises(ObservationConsentRequired):
+            self.observer.observe_telemetry(profile, "evt-1", "collision_guard_telemetry", {"distance_cm": 5.0})
+
+        self.observer.set_source_consent(profile, "collision_guard_telemetry", True)
+        result = self.observer.observe_telemetry(profile, "evt-1", "collision_guard_telemetry", {"distance_cm": 5.0})
+        self.assertEqual(result.status, "alert")
+        self.assertEqual(result.alert["category"], "collision_hazard")
+
+    def test_observe_telemetry_unsupported_source(self):
+        profile = "speaker-gamma"
+        self.observer.set_consent(profile, True)
+        result = self.observer.observe_telemetry(profile, "evt-bad", "unsupported_channel", {})
+        self.assertEqual(result.status, "NOT_SUPPORTED")
+
+    def test_digital_twin_and_thermal_telemetry_alert(self):
+        profile = "speaker-delta"
+        self.observer.set_source_consent(profile, "digital_twin_simulation", True)
+        # Over-temperature trigger (> 80C)
+        result = self.observer.observe_telemetry(profile, "evt-th", "digital_twin_simulation", {"max_temperature_c": 95.5})
+        self.assertEqual(result.status, "alert")
+        self.assertEqual(result.alert["category"], "thermal_or_electrical_overload")
+
+        # Safe simulation
+        result_safe = self.observer.observe_telemetry(profile, "evt-th2", "digital_twin_simulation", {"max_temperature_c": 45.0}, now=100.0)
+        self.assertEqual(result_safe.status, "no_alert")
+
+    def test_camera_and_presence_telemetry(self):
+        profile = "speaker-eps"
+        self.observer.set_source_consent(profile, "user_camera_observation", True)
+        self.observer.set_source_consent(profile, "presence_telemetry", True)
+
+        res_cam = self.observer.observe_telemetry(profile, "cam-1", "user_camera_observation", {"detected_hazards": ["uninsulated_high_voltage"]}, now=10.0)
+        self.assertEqual(res_cam.status, "alert")
+        self.assertIn("visual_hazard", res_cam.alert["category"])
+
+        res_pres = self.observer.observe_telemetry(profile, "pres-1", "presence_telemetry", {"fatigue_detected": True}, now=80.0)
+        self.assertEqual(res_pres.status, "alert")
+        self.assertEqual(res_pres.alert["category"], "user_fatigue")
 
 
 class _VerifiedAgent:

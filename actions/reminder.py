@@ -303,55 +303,43 @@ def reminder(
             return f"{('Pomodoro focus' if action == 'pomodoro' else 'Countdown timer')} started for {minutes} minutes in the HUD."
         return "The HUD timer is unavailable in this session."
 
-    date_str = parameters.get("date", "").strip()
-    time_str = parameters.get("time", "").strip()
-    message  = parameters.get("message", "Reminder").strip()
+    date_str = str(parameters.get("date") or "").strip()
+    time_str = str(parameters.get("time") or "").strip()
+    message  = str(parameters.get("message") or "Reminder").strip()
+    time_expression = str(parameters.get("time_expression") or "").strip()
+    repeat_interval = parameters.get("repeat_interval")
 
-    if not date_str or not time_str:
-        return "I need both a date and a time to set a reminder."
+    if not time_expression:
+        if date_str and time_str:
+            time_expression = f"{date_str} {time_str}"
+        elif time_str:
+            time_expression = time_str
+        elif date_str:
+            time_expression = date_str
 
-    try:
-        target_dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
-    except ValueError:
-        return "I couldn't parse that date or time. Please use YYYY-MM-DD and HH:MM."
-
-    if target_dt <= datetime.now():
-        return "That time has already passed — I can't set a reminder in the past."
-
-    os_name    = _get_os()
-    safe_msg   = _sanitise(message)
-    task_name  = f"JARVISReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+    if not time_expression:
+        return "I need a date or time to set a reminder."
 
     try:
-        script_path = _write_notify_script(task_name, safe_msg, os_name)
+        from app.scheduler import schedule_reminder_task, get_user_timezone
+        task = schedule_reminder_task(
+            task_description=message,
+            time_expression=time_expression,
+            repeat_interval=repeat_interval,
+        )
+        trigger_iso = task["trigger_time"]
+        dt = datetime.fromisoformat(trigger_iso).astimezone(get_user_timezone())
+        friendly_time = dt.strftime("%B %d at %I:%M %p")
+        if player:
+            player.write_log(f"[Reminder] ✅ {friendly_time} — {message[:40]}")
+            if hasattr(player, "add_reminder_card"):
+                try:
+                    player.add_reminder_card(message, dt)
+                except Exception:
+                    pass
+        return f"Reminder set for {friendly_time}: {message} (Task ID: {task['task_id']})."
     except Exception as e:
-        return f"Could not prepare the reminder script: {e}"
-
-    try:
-        if os_name == "windows":
-            job_id = _schedule_windows(target_dt, task_name, script_path, safe_msg)
-        elif os_name == "mac":
-            job_id = _schedule_mac(target_dt, task_name, script_path)
-        else:
-            job_id = _schedule_linux(target_dt, task_name, script_path)
-    except Exception as e:
-        script_path.unlink(missing_ok=True)
-        print(f"[Reminder] ❌ Scheduling exception: {e}")
-        return "Something went wrong while scheduling the reminder."
-
-    if not job_id:
-        return "I couldn't register the reminder with the system scheduler."
-
-    if player:
-        player.write_log(f"[Reminder] ✅ {date_str} {time_str} — {safe_msg[:40]}")
-        if hasattr(player, "add_reminder_card"):
-            try:
-                player.add_reminder_card(safe_msg, target_dt)
-            except Exception as exc:
-                print(f"[Reminder] HUD countdown registration failed: {exc}")
-
-    friendly_time = target_dt.strftime("%B %d at %I:%M %p")
-    return f"Reminder set for {friendly_time}."
+        return f"Could not schedule reminder: {e}"
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────

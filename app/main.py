@@ -1,4 +1,5 @@
 from __future__ import annotations
+import inspect
 
 import asyncio
 import base64
@@ -7,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -24,21 +26,39 @@ if str(PROJECT_ROOT) not in sys.path:
 # .env ගොනුව නිවැරදිව load කරගැනීම
 load_dotenv(PROJECT_ROOT / ".env", override=True)
 
+# Application-wide structured logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [%(name)s]: %(message)s",
+)
+
 # Response සහ CORSMiddleware නිවැරදිව import කිරීම
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from google.genai import types
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, FileResponse
 
 from app import access_control
-from app.agent import MAX_AUDIO_BYTES, FridayAgent
+from app.agent import MAX_AUDIO_BYTES, FridayAgent, parse_visual_transform_tag
+from core.vocal_behavior import strip_visual_tags
 from app.web_bridge import WebPlayerBridge
 from app.digital_twin import DigitalTwinEngine, bind_default_engine
 from app.ambient_observer import (
     AmbientObserver,
     ObservationConsentRequired,
     ObservationRateLimited,
+)
+from app.proactive_engine import (
+    EvidenceItem,
+    EvidenceProvenance,
+    EventType,
+    InterventionDecision,
+    InterventionLevel,
+    ProactiveDecisionEngine,
+    ProactiveEvent,
+    SafetyClassification,
+    UserActivityContext,
 )
 from app.presence import PresenceEngine
 from app.predictive_engine import (
@@ -114,6 +134,17 @@ async def _start_telegram_or_schedule_retry(
     return None
 
 
+class ScheduleTaskRequest(BaseModel):
+    task_description: str = Field(min_length=1, max_length=500)
+    time_expression: str = Field(min_length=1, max_length=128)
+    repeat_interval: str | None = Field(default=None, max_length=64)
+
+
+class Reconstruct3DRequest(BaseModel):
+    images: list[str] = Field(..., min_length=1, max_length=16)
+    object_type: str = Field(default="general", max_length=64)
+
+
 class ChatTextRequest(BaseModel):
     message: str = Field(min_length=1, max_length=16_000)
     session_id: str = Field(default="default", min_length=1, max_length=128)
@@ -127,6 +158,38 @@ class ConfirmationRequest(BaseModel):
 
 class ToolProposalRequest(BaseModel):
     capability: str = Field(min_length=1, max_length=500)
+    master_passphrase: str = Field(min_length=1, max_length=1024)
+
+
+class ToolQuarantineRequest(BaseModel):
+    tool_name: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="Manual quarantine by operator", min_length=1, max_length=500)
+    master_passphrase: str = Field(min_length=1, max_length=1024)
+
+
+class ToolRollbackRequest(BaseModel):
+    tool_name: str = Field(min_length=1, max_length=128)
+    target_status: str = Field(default="staged", min_length=1, max_length=32)
+    master_passphrase: str = Field(min_length=1, max_length=1024)
+
+
+class ToolDeployRequest(BaseModel):
+    tool_name: str = Field(min_length=1, max_length=128)
+    master_passphrase: str = Field(min_length=1, max_length=1024)
+
+
+class MissingCapabilityRequest(BaseModel):
+    capability: str = Field(min_length=1, max_length=500)
+
+
+class ProactiveFeedbackRequest(BaseModel):
+    event_id: str = Field(min_length=1, max_length=128)
+    accepted: bool
+    feedback: str = Field(default="", max_length=500)
+
+
+class SelfImprovementRollbackRequest(BaseModel):
+    reason: str = Field(default="Manual rollback", max_length=500)
     master_passphrase: str = Field(min_length=1, max_length=1024)
 
 
@@ -182,6 +245,24 @@ class AmbientConsentRequest(BaseModel):
     enabled: StrictBool
 
 
+class ProactiveModeRequest(BaseModel):
+    mode: StrictStr = Field(min_length=1, max_length=64)
+
+
+class InterruptionPreferencesRequest(BaseModel):
+    quiet_mode: bool | None = None
+    guardian_mode: bool | None = None
+    voice_notifications_enabled: bool | None = None
+    min_voice_priority: str | None = Field(default=None, max_length=32)
+    custom_cooldown_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+    interruption_style: str | None = Field(default=None, max_length=32)
+
+
+class ScenarioEvaluationRequest(BaseModel):
+    scenario: StrictStr = Field(min_length=1, max_length=32)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
 class PresenceTelemetryRequest(BaseModel):
     pir_active: StrictBool
     person_count: StrictInt = Field(ge=0)
@@ -198,9 +279,36 @@ class AmbientObservationRequest(BaseModel):
     content: StrictStr = Field(min_length=1, max_length=16_384)
 
 
+class ProactiveEvaluationRequest(BaseModel):
+    event_id: StrictStr = Field(min_length=1, max_length=128)
+    event_type: StrictStr = Field(min_length=1, max_length=64)
+    severity: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    source: StrictStr = Field(default="api", min_length=1, max_length=64)
+    affected_component: StrictStr = Field(default="system", min_length=1, max_length=128)
+    summary: StrictStr = Field(default="", max_length=500)
+    recommended_action: StrictStr = Field(min_length=1, max_length=500)
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    safety_classification: StrictStr = Field(default="ADVISORY")
+    context: dict[str, Any] | None = None
+    client_type: StrictStr | None = None
+    broadcast: StrictBool = False
+
+
 class ReflectionFeedbackRequest(BaseModel):
     prediction_id: StrictStr = Field(min_length=1, max_length=128)
     actual_success: StrictBool
+
+
+class ExperienceRecordRequest(BaseModel):
+    domain: StrictStr = Field(min_length=1, max_length=64)
+    problem_signature: StrictStr = Field(min_length=1, max_length=128)
+    lesson_learned: StrictStr = Field(min_length=1, max_length=1000)
+    context_summary: StrictStr = Field(default="", max_length=1000)
+    action_taken: StrictStr = Field(default="", max_length=500)
+    outcome: StrictStr = Field(default="SUCCESS", max_length=32)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class DefenseAssetRegistrationRequest(BaseModel):
@@ -348,6 +456,9 @@ async def lifespan(application: FastAPI):
     bridge.set_loop(event_loop)
     telegram = None
     telegram_retry_task: asyncio.Task | None = None
+    telegram_voice = None
+    scheduler_service: Any = None
+    proactive_daemon: Any = None
     simulation_service: SimulationJobManager | None = None
     digital_twin: DigitalTwinEngine | None = None
     defense_orchestrator: DefenseOrchestrator | None = None
@@ -367,6 +478,16 @@ async def lifespan(application: FastAPI):
         bind_default_engine(digital_twin)
         agent = FridayAgent(bridge)
         application.state.bridge = bridge
+
+        # ── Database Sync Reconciliation (Tools, Shared History, Long-Term Memory) ──
+        try:
+            await agent.sync_database_state()
+        except Exception as exc:
+            _LOG.critical(
+                "CRITICAL: Failed to reconcile state from Supabase database; "
+                "operating with local caches: %s",
+                exc,
+            )
         application.state.agent = agent
         application.state.api_token = _API_TOKEN
         application.state.succession = agent.succession
@@ -376,16 +497,41 @@ async def lifespan(application: FastAPI):
         application.state.presence_engine = PresenceEngine()
         application.state.reflection_ledger = reflection_ledger
         application.state.cognitive_io_slots = asyncio.Semaphore(2)
+        proactive_engine = ProactiveDecisionEngine()
+        application.state.proactive_engine = proactive_engine
+        application.state.proactive_router = getattr(agent, "proactive_router", None)
+        application.state.experience_engine = getattr(agent, "experience_engine", None)
+        application.state.self_improvement = getattr(agent, "self_improvement", None)
+        application.state.cognitive_behavior = getattr(agent, "cognitive_behavior", None)
+
+        # ── Safe Config Directory & State Initialization ──────────────────
+        config_dir_env = os.environ.get("FRIDAY_CONFIG_DIR", "").strip()
+        if config_dir_env:
+            config_dir = Path(config_dir_env).expanduser().resolve()
+        else:
+            default_fallback = Path("/tmp/friday_config") if os.name != "nt" else (Path(os.environ.get("TEMP", "C:/Windows/Temp")) / "friday_config")
+            config_dir = default_fallback.resolve()
+            os.environ["FRIDAY_CONFIG_DIR"] = str(config_dir)
+
+        is_config_writable = False
+        try:
+            config_dir.mkdir(parents=True, exist_ok=True)
+            is_config_writable = os.access(config_dir, os.W_OK)
+        except Exception as exc:
+            _LOG.warning("Config directory %s is not writable: %s", config_dir, exc)
 
         # ── Auto-Bootstrap Master Passphrase from .env on First Boot ───────
-        initial_passphrase = os.environ.get("FRIDAY_MASTER_PASSPHRASE", "FRIDAY@ACCESSAPPROVED").strip()
-        if initial_passphrase and len(initial_passphrase) >= 16:
-            try:
-                if not access_control.master_passphrase_configured():
-                    access_control.configure_master_passphrase(initial_passphrase)
-                    _LOG.info("🔐 [MasterAuth] Master Passphrase successfully auto-configured from .env.")
-            except Exception as exc:
-                _LOG.debug("Master auth auto-bootstrap status: %s", exc)
+        if is_config_writable:
+            initial_passphrase = os.environ.get("FRIDAY_MASTER_PASSPHRASE", "FRIDAY@ACCESSAPPROVED").strip()
+            if initial_passphrase and len(initial_passphrase) >= 16:
+                try:
+                    if not access_control.master_passphrase_configured():
+                        access_control.configure_master_passphrase(initial_passphrase)
+                        _LOG.info("🔐 [MasterAuth] Master Passphrase successfully auto-configured from .env.")
+                except Exception as exc:
+                    _LOG.debug("Master auth auto-bootstrap status: %s", exc)
+        else:
+            _LOG.warning("Config directory is not writable; skipping Master Passphrase write bootstrap.")
         # ───────────────────────────────────────────────────────────────────
 
         def defense_alert(message: str) -> None:
@@ -493,20 +639,137 @@ async def lifespan(application: FastAPI):
                 lambda: asyncio.create_task(send_alert())
             )
 
+        def confirm_log(message: str) -> None:
+            bridge.write_log(message)
+            text = str(message or "").strip()
+            if not (text.startswith("SYS: Request granted via Telegram ") or text.startswith("ERR: ")):
+                return
+            body = text
+            if " — " in text:
+                after_dash = text.split(" — ", 1)[1]
+                if ". " in after_dash:
+                    body = after_dash.split(". ", 1)[1].strip() or after_dash
+                else:
+                    body = after_dash
+            if not body or body in {"Done.", "Confirmed."}:
+                return
+            if (
+                "Initiating Telegram voice call" in body
+                or "Scheduled Telegram" in body
+                or "Outbound message to" in body
+            ):
+                return
+
+            async def send_confirm_result() -> None:
+                try:
+                    from app.telegram_bot import send_telegram_alert
+                    prefix = "⚠️ " if text.startswith("ERR: ") else "✅ "
+                    await send_telegram_alert(f"{prefix}{body}")
+                except Exception:
+                    _LOG.debug("Could not forward confirmed action result to Telegram.", exc_info=True)
+
+            try:
+                event_loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(send_confirm_result())
+                )
+            except Exception:
+                pass
+
         security.bind(logger=security_log)
         confirm_gate.bind(
             show=bridge.show_confirmation,
             hide=bridge.hide_confirmation,
-            log=bridge.write_log,
+            log=confirm_log,
         )
         from app.telegram_bot import TelegramBotService
 
         telegram = TelegramBotService(agent)
         telegram_retry_task = await _start_telegram_or_schedule_retry(telegram)
         application.state.telegram = telegram
+
+        async def _send_startup_telegram_notice() -> None:
+            for _ in range(15):
+                if getattr(telegram, "is_running", False):
+                    break
+                await asyncio.sleep(1.0)
+            if getattr(telegram, "is_running", False) and getattr(telegram, "_alert_chat_ids", None):
+                try:
+                    await telegram.send_alert("Application started successfully.")
+                except Exception as exc:
+                    _LOG.debug("Could not send Telegram startup notice: %s", exc)
+
+        telegram_startup_task: asyncio.Task | None = asyncio.create_task(
+            _send_startup_telegram_notice(),
+            name="friday-telegram-startup-notice",
+        )
+
+        # ── Telegram Voice Service (MTProto Dedicated User Account) ────────
+        from app.telegram_voice.client import TelegramVoiceClient
+        from app.telegram_voice.config import get_telegram_voice_settings
+
+        telegram_voice = None
+        voice_settings = get_telegram_voice_settings()
+        if not voice_settings.is_configured:
+            _LOG.info("Telegram MTProto Voice Calling is DISABLED (unconfigured).")
+            application.state.telegram_voice = None
+        else:
+            try:
+                voice_client = TelegramVoiceClient(
+                    settings=voice_settings,
+                    agent=agent,
+                    bot_notifier=agent.send_telegram_alert if hasattr(agent, "send_telegram_alert") else None,
+                )
+                voice_init_success = await voice_client.initialize()
+                if voice_init_success:
+                    telegram_voice = voice_client
+                    application.state.telegram_voice = voice_client
+                    _LOG.info("Telegram MTProto Voice Calling is READY.")
+                else:
+                    _LOG.warning("Telegram MTProto Voice Calling initialization FAILED (not authorized or offline).")
+                    application.state.telegram_voice = None
+                    try:
+                        await voice_client.disconnect()
+                    except Exception:
+                        pass
+            except Exception as voice_exc:
+                _LOG.warning(
+                    "Telegram MTProto Voice Calling startup error: %s; backend startup continuing.",
+                    voice_exc,
+                    exc_info=True,
+                )
+                application.state.telegram_voice = None
+                if "voice_client" in locals() and voice_client is not None:
+                    try:
+                        await voice_client.disconnect()
+                    except Exception:
+                        pass
+
+        from app.scheduler import SchedulerService, bind_default_scheduler
+        scheduler_service = SchedulerService(agent=agent, bridge=bridge, poll_interval=15.0)
+        await scheduler_service.start()
+        bind_default_scheduler(scheduler_service)
+        application.state.scheduler = scheduler_service
+
+        from app.proactive_daemon import ProactiveDaemon
+        proactive_daemon = ProactiveDaemon(agent=agent, check_interval=10.0)
+        await proactive_daemon.start()
+        application.state.proactive_daemon = proactive_daemon
+        agent.proactive_daemon = proactive_daemon
         yield
     finally:
         try:
+            if telegram_voice is not None:
+                try:
+                    await telegram_voice.disconnect()
+                except Exception as exc:
+                    _LOG.warning("Could not cleanly disconnect Telegram Voice client: %s", exc)
+                finally:
+                    telegram_voice = None
+            if "telegram_startup_task" in locals() and telegram_startup_task is not None:
+                telegram_startup_task.cancel()
+                await asyncio.gather(
+                    telegram_startup_task, return_exceptions=True
+                )
             if telegram_retry_task is not None:
                 telegram_retry_task.cancel()
                 await asyncio.gather(
@@ -515,6 +778,14 @@ async def lifespan(application: FastAPI):
             if telegram is not None:
                 await telegram.stop()
         finally:
+            try:
+                if scheduler_service is not None:
+                    await scheduler_service.stop()
+                if proactive_daemon is not None:
+                    await proactive_daemon.stop()
+                bind_default_scheduler(None)
+            except Exception:
+                pass
             try:
                 bind_default_orchestrator(None)
                 if defense_orchestrator is not None:
@@ -546,9 +817,16 @@ app.add_middleware(
 )
 
 
-# ── 2. Global Preflight OPTIONS Handler (405 Method Not Allowed වළක්වයි) ───────
+# ── 2. Global Preflight OPTIONS Handler & Root Route ───────────────────────────
+@app.get("/")
+async def root() -> dict[str, str]:
+    return {"status": "ok", "assistant": "F.R.I.D.A.Y.", "version": "1.0.0"}
+
+
+@app.options("")
+@app.options("/")
 @app.options("/{full_path:path}")
-async def options_handler(request: Request, full_path: str):
+async def options_handler(request: Request, full_path: str = ""):
     response = Response(status_code=200)
     origin = request.headers.get("origin", "*")
     response.headers["Access-Control-Allow-Origin"] = origin
@@ -569,9 +847,19 @@ async def sanctuary_lockdown_gate(request: Request, call_next):
         "/api/twin/simulate",
         "/api/ambient/consent",
         "/api/ambient/observe",
+        "/api/proactive/evaluate",
         "/api/reflection/outcomes",
     } or request.url.path.startswith(
-        ("/api/reflection/", "/api/defense/", "/api/robotics/")
+        (
+            "/api/reflection/",
+            "/api/defense/",
+            "/api/robotics/",
+            "/api/experience/",
+            "/api/proactive/",
+            "/api/self-improvement/",
+            "/api/tool-maker/",
+            "/api/cognitive/",
+        )
     ):
         content_length = request.headers.get("content-length")
         if content_length:
@@ -737,6 +1025,31 @@ async def telegram_webhook(request: Request) -> dict[str, str]:
     return {"status": "processed" if processed else "ignored_or_duplicate"}
 
 
+@app.get("/api/chat/history", dependencies=[Depends(require_api_token)])
+@app.get("/api/chat-history", dependencies=[Depends(require_api_token)])
+async def get_chat_history(
+    request: Request,
+    session_id: str = Query(default="default", max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
+    speaker_token: str | None = Header(default=None, alias="X-Friday-Speaker-Token"),
+) -> dict[str, Any]:
+    from memory.persistence import get_persistence_store
+    store = get_persistence_store()
+
+    # Authenticate user identity from trusted backend credentials
+    token = speaker_token or request.headers.get("X-Speaker-Token") or request.query_params.get("speaker_token")
+    agent = getattr(request.app.state, "agent", None)
+    speaker = agent._verified_speaker(token) if (agent and token and hasattr(agent, "_verified_speaker")) else None
+    role = speaker["role"] if speaker else "GUEST"
+
+    # Telegram sessions are strictly isolated to the Telegram bot integration
+    if session_id.startswith("telegram-") and role != "MASTER":
+        return {"history": [], "session_id": session_id}
+
+    history = store.load_chat_history(session_id=session_id, limit=limit, role=role)
+    return {"history": history, "session_id": session_id}
+
+
 @app.post("/api/chat-text", dependencies=[Depends(require_api_token)])
 async def chat_text(payload: ChatTextRequest, request: Request) -> dict[str, str]:
     try:
@@ -784,6 +1097,29 @@ async def chat_voice(
         "speaker_name": result.get("speaker_name", "Guest"),
         "speaker_role": result.get("speaker_role", "GUEST"),
     }
+
+
+@app.post("/api/vision/reconstruct-3d", dependencies=[Depends(require_api_token)])
+async def reconstruct_3d_endpoint(payload: Reconstruct3DRequest) -> dict[str, Any]:
+    from app.vision.reconstruction_manager import get_reconstruction_manager
+    manager = get_reconstruction_manager()
+    try:
+        return await manager.reconstruct_3d(payload.images, payload.object_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _LOG.exception("3D Reconstruction endpoint failed.")
+        raise HTTPException(status_code=500, detail=f"3D reconstruction failed: {exc}") from exc
+
+
+@app.api_route("/api/vision/models/{filename}", methods=["GET", "HEAD"])
+async def get_vision_model_file(filename: str) -> FileResponse:
+    if not re.match(r"^[A-Za-z0-9._-]+\.(glb|gltf)$", filename):
+        raise HTTPException(status_code=400, detail="Invalid model filename.")
+    file_path = PROJECT_ROOT / "assets" / "holo" / "props" / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Model file not found.")
+    return FileResponse(file_path, media_type="model/gltf-binary")
 
 
 @app.post(
@@ -992,6 +1328,328 @@ async def observe_ambient_event(
     return result.as_dict()
 
 
+@app.post("/api/proactive/evaluate", dependencies=[Depends(require_api_token)])
+async def evaluate_proactive_event(
+    payload: ProactiveEvaluationRequest,
+    request: Request,
+) -> dict[str, Any]:
+    proactive_engine = getattr(request.app.state, "proactive_engine", None)
+    if proactive_engine is None:
+        raise HTTPException(status_code=503, detail="Proactive engine is unavailable.")
+
+    try:
+        e_type = EventType(payload.event_type.upper())
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid event_type '{payload.event_type}'. Must be one of {[t.value for t in EventType]}."
+        )
+
+    try:
+        s_class = SafetyClassification(payload.safety_classification.upper())
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid safety_classification '{payload.safety_classification}'. Must be one of {[c.value for c in SafetyClassification]}."
+        )
+
+    evidence_items = []
+    for ev in payload.evidence:
+        if isinstance(ev, dict):
+            try:
+                provenance = EvidenceProvenance(str(ev.get("provenance", "UNKNOWN")).upper())
+            except ValueError:
+                provenance = EvidenceProvenance.UNKNOWN
+            evidence_items.append(
+                EvidenceItem(
+                    label=str(ev.get("label") or ev.get("source") or "telemetry"),
+                    provenance=provenance,
+                    details=str(ev.get("details") or ev.get("content") or ""),
+                    confidence=float(ev.get("confidence", payload.confidence)),
+                )
+            )
+
+    user_context = None
+    if payload.context and isinstance(payload.context, dict):
+        user_context = UserActivityContext(
+            is_speaking=bool(payload.context.get("is_speaking", False)),
+            is_typing=bool(payload.context.get("is_typing", False)),
+            quiet_mode=bool(payload.context.get("quiet_mode", False)),
+            guardian_mode=bool(payload.context.get("guardian_mode", False)),
+        )
+
+    event = ProactiveEvent(
+        event_id=payload.event_id,
+        event_type=e_type,
+        source=payload.source,
+        severity=payload.severity,
+        confidence=payload.confidence,
+        affected_component=payload.affected_component or payload.summary or "system",
+        recommended_action=payload.recommended_action,
+        safety_classification=s_class,
+        evidence=evidence_items,
+    )
+
+    decision = proactive_engine.evaluate_event(event, context=user_context)
+
+    dispatch_result = None
+    agent = getattr(request.app.state, "agent", None)
+    if decision.should_intervene and agent is not None:
+        if payload.broadcast:
+            dispatch_result = await agent.broadcast_proactive_intervention(decision)
+        else:
+            client_t = payload.client_type or "web"
+            dispatch_result = await agent.route_proactive_decision(decision, client_type=client_t)
+
+    return {
+        "decision": decision.as_dict(),
+        "dispatched": dispatch_result,
+    }
+
+
+@app.get("/api/proactive/consent", dependencies=[Depends(require_api_token)])
+async def proactive_consent_status(
+    request: Request,
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
+) -> dict[str, Any]:
+    observer = getattr(request.app.state, "ambient_observer", None)
+    if observer is None:
+        raise HTTPException(status_code=503, detail="Ambient observer is unavailable.")
+    profile_id = _ambient_profile_id(request, speaker_token)
+    return {
+        "enabled": observer.consent_status(profile_id),
+        "profile_id": profile_id,
+    }
+
+
+@app.post("/api/proactive/consent", dependencies=[Depends(require_api_token)])
+async def set_proactive_consent(
+    payload: AmbientConsentRequest,
+    request: Request,
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
+) -> dict[str, Any]:
+    observer = getattr(request.app.state, "ambient_observer", None)
+    if observer is None:
+        raise HTTPException(status_code=503, detail="Ambient observer is unavailable.")
+    profile_id = _ambient_profile_id(request, speaker_token)
+    try:
+        enabled = observer.set_consent(profile_id, payload.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "enabled": enabled,
+        "profile_id": profile_id,
+        "status": "updated",
+    }
+
+
+@app.get("/api/proactive/mode", dependencies=[Depends(require_api_token)])
+async def get_proactive_mode(request: Request) -> dict[str, str]:
+    observer = getattr(request.app.state, "ambient_observer", None)
+    if observer is None:
+        raise HTTPException(status_code=503, detail="Ambient observer is unavailable.")
+    return {"mode": observer.get_mode().value}
+
+
+@app.post("/api/proactive/mode", dependencies=[Depends(require_api_token)])
+async def set_proactive_mode(
+    payload: ProactiveModeRequest,
+    request: Request,
+) -> dict[str, str]:
+    observer = getattr(request.app.state, "ambient_observer", None)
+    if observer is None:
+        raise HTTPException(status_code=503, detail="Ambient observer is unavailable.")
+    try:
+        updated_mode = observer.set_mode(payload.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"mode": updated_mode.value, "status": "updated"}
+
+
+@app.get("/api/proactive/status", dependencies=[Depends(require_api_token)])
+async def get_proactive_status(
+    request: Request,
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
+) -> dict[str, Any]:
+    observer = getattr(request.app.state, "ambient_observer", None)
+    proactive_engine = getattr(request.app.state, "proactive_engine", None)
+    proactive_daemon = getattr(request.app.state, "proactive_daemon", None)
+    self_improvement = getattr(request.app.state, "self_improvement", None)
+
+    profile_id = _ambient_profile_id(request, speaker_token)
+    observer_mode = observer.get_mode().value if observer is not None else "unavailable"
+    consent_status = observer.consent_status(profile_id) if observer is not None else False
+    daemon_running = bool(getattr(proactive_daemon, "_running", False)) if proactive_daemon is not None else False
+
+    si_metrics = self_improvement.assess_performance().as_dict() if self_improvement is not None else {}
+    si_config = self_improvement.get_config().as_dict() if self_improvement is not None else {}
+
+    return {
+        "status": "operational" if proactive_engine is not None else "degraded",
+        "observer_mode": observer_mode,
+        "consent": consent_status,
+        "daemon_running": daemon_running,
+        "self_improvement_metrics": si_metrics,
+        "adaptive_config": si_config,
+    }
+
+
+@app.get("/api/proactive/experiences", dependencies=[Depends(require_api_token)])
+async def get_proactive_experiences(
+    request: Request,
+    domain: str | None = Query(default=None),
+    query: str | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=50),
+) -> dict[str, Any]:
+    exp_engine = getattr(request.app.state, "experience_engine", None)
+    if exp_engine is None:
+        raise HTTPException(status_code=503, detail="Experience engine is unavailable.")
+    lessons = exp_engine.query_lessons(domain=domain, query=query, limit=limit)
+    return {
+        "count": len(lessons),
+        "lessons": [r.as_dict() for r in lessons],
+    }
+
+
+@app.get("/api/cognitive/preferences", dependencies=[Depends(require_api_token)])
+async def get_cognitive_preferences(
+    request: Request,
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
+) -> dict[str, Any]:
+    coordinator = getattr(request.app.state, "cognitive_behavior", None)
+    if coordinator is None:
+        raise HTTPException(status_code=503, detail="Cognitive behavior coordinator is unavailable.")
+    profile_id = _ambient_profile_id(request, speaker_token)
+    prefs = coordinator.get_preferences(profile_id)
+    return prefs.as_dict()
+
+
+@app.post("/api/cognitive/preferences", dependencies=[Depends(require_api_token)])
+async def update_cognitive_preferences(
+    payload: InterruptionPreferencesRequest,
+    request: Request,
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
+) -> dict[str, Any]:
+    coordinator = getattr(request.app.state, "cognitive_behavior", None)
+    if coordinator is None:
+        raise HTTPException(status_code=503, detail="Cognitive behavior coordinator is unavailable.")
+    profile_id = _ambient_profile_id(request, speaker_token)
+    updated = coordinator.update_preferences(
+        user_id=profile_id,
+        quiet_mode=payload.quiet_mode,
+        guardian_mode=payload.guardian_mode,
+        voice_notifications_enabled=payload.voice_notifications_enabled,
+        min_voice_priority=payload.min_voice_priority,
+        custom_cooldown_seconds=payload.custom_cooldown_seconds,
+        interruption_style=payload.interruption_style,
+    )
+    return updated.as_dict()
+
+
+@app.get("/api/cognitive/pending", dependencies=[Depends(require_api_token)])
+async def get_pending_notifications(request: Request) -> dict[str, Any]:
+    coordinator = getattr(request.app.state, "cognitive_behavior", None)
+    if coordinator is None:
+        raise HTTPException(status_code=503, detail="Cognitive behavior coordinator is unavailable.")
+    pending = coordinator.get_pending_notifications()
+    return {"count": len(pending), "queued": pending}
+
+
+@app.post("/api/cognitive/flush-pause", dependencies=[Depends(require_api_token)])
+async def flush_pause_queue(request: Request) -> dict[str, Any]:
+    coordinator = getattr(request.app.state, "cognitive_behavior", None)
+    if coordinator is None:
+        raise HTTPException(status_code=503, detail="Cognitive behavior coordinator is unavailable.")
+    flushed = coordinator.flush_on_natural_pause()
+    return {"count": len(flushed), "delivered": [f.spoken_text for f in flushed]}
+
+
+@app.post("/api/cognitive/evaluate-scenario", dependencies=[Depends(require_api_token)])
+async def evaluate_scenario_endpoint(
+    payload: ScenarioEvaluationRequest,
+    request: Request,
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
+) -> dict[str, Any]:
+    coordinator = getattr(request.app.state, "cognitive_behavior", None)
+    if coordinator is None:
+        raise HTTPException(status_code=503, detail="Cognitive behavior coordinator is unavailable.")
+    profile_id = _ambient_profile_id(request, speaker_token)
+    sc = payload.scenario.upper()
+    params = payload.parameters
+
+    if sc == "A":
+        decision = coordinator.evaluate_scenario_a_battery_led(
+            has_9v_battery=bool(params.get("has_9v_battery", True)),
+            has_led=bool(params.get("has_led", True)),
+            has_resistor=bool(params.get("has_resistor", False)),
+            series_resistance_ohms=float(params.get("series_resistance_ohms", 0.0)),
+            user_id=profile_id,
+        )
+    elif sc == "B":
+        decision = coordinator.evaluate_scenario_b_repeated_error(
+            error_name=str(params.get("error_name", "SyntaxError")),
+            occurrence_count=int(params.get("occurrence_count", 2)),
+            error_detail=str(params.get("error_detail", "missing closing bracket")),
+            user_id=profile_id,
+        )
+    elif sc == "C":
+        decision = coordinator.evaluate_scenario_c_temperature_risk(
+            measured_temp_c=float(params.get("measured_temp_c", 85.0)),
+            safe_limit_c=float(params.get("safe_limit_c", 80.0)),
+            component_name=str(params.get("component_name", "Drive Motor Junction")),
+            user_id=profile_id,
+        )
+    elif sc == "D":
+        decision = coordinator.evaluate_scenario_d_workflow_improvement(
+            suggestion=str(params.get("suggestion", "Enable automated test runner watch mode")),
+            user_id=profile_id,
+        )
+    elif sc == "E":
+        from app.proactive_engine import EventType, ProactiveEvent, SafetyClassification
+        sev = float(params.get("severity", 0.5))
+        conf = float(params.get("confidence", 0.8))
+        ev_type_raw = str(params.get("event_type", "EFFICIENCY_SUGGESTION")).upper()
+        try:
+            ev_type = EventType(ev_type_raw)
+        except ValueError:
+            ev_type = EventType.EFFICIENCY_SUGGESTION
+        event = ProactiveEvent(
+            event_id=str(params.get("event_id", "scenario_e_test")),
+            event_type=ev_type,
+            source="user_session",
+            severity=sev,
+            confidence=conf,
+            affected_component=str(params.get("affected_component", "Current Task")),
+            recommended_action=str(params.get("recommended_action", "Check workflow")),
+            safety_classification=(
+                SafetyClassification.HAZARD_CRITICAL if sev > 0.85 and conf > 0.8
+                else SafetyClassification.ADVISORY
+            ),
+        )
+        decision = coordinator.evaluate_scenario_e_intensive_work(
+            event=event,
+            user_is_speaking=bool(params.get("is_speaking", False)),
+            user_is_typing=bool(params.get("is_typing", True)),
+            user_id=profile_id,
+        )
+    else:
+        raise HTTPException(status_code=422, detail=f"Unknown scenario '{payload.scenario}'. Expected A, B, C, D, or E.")
+
+    return decision.as_dict()
+
+
 @app.post("/api/reflection/outcomes", dependencies=[Depends(require_api_token)])
 async def record_reflection_feedback(
     payload: ReflectionFeedbackRequest, request: Request
@@ -1033,6 +1691,44 @@ async def reflection_report(request: Request) -> dict[str, Any]:
         ) from exc
     except HTTPException:
         raise
+
+
+@app.get("/api/experience/lessons", dependencies=[Depends(require_api_token)])
+async def get_experience_lessons(
+    request: Request,
+    domain: str | None = Query(default=None),
+    query: str | None = Query(default=None),
+    limit: int = Query(default=5, ge=1, le=50),
+) -> dict[str, Any]:
+    exp_engine = getattr(request.app.state, "experience_engine", None)
+    if exp_engine is None:
+        raise HTTPException(status_code=503, detail="Experience engine is unavailable.")
+    lessons = exp_engine.query_lessons(domain=domain, query=query, limit=limit)
+    return {
+        "count": len(lessons),
+        "lessons": [r.as_dict() for r in lessons],
+    }
+
+
+@app.post("/api/experience/record", dependencies=[Depends(require_api_token)])
+async def record_experience_endpoint(
+    payload: ExperienceRecordRequest,
+    request: Request,
+) -> dict[str, Any]:
+    exp_engine = getattr(request.app.state, "experience_engine", None)
+    if exp_engine is None:
+        raise HTTPException(status_code=503, detail="Experience engine is unavailable.")
+    rec = exp_engine.record_experience(
+        domain=payload.domain,
+        problem_signature=payload.problem_signature,
+        lesson_learned=payload.lesson_learned,
+        context_summary=payload.context_summary,
+        action_taken=payload.action_taken,
+        outcome=payload.outcome,
+        confidence=payload.confidence,
+        metadata=payload.metadata,
+    )
+    return rec.as_dict()
 
 
 def _defense_services(request: Request) -> tuple[AuthorizedAssetRegistry, DefenseOrchestrator, IncidentLedger]:
@@ -1097,8 +1793,21 @@ async def register_defense_asset(
 @app.get("/api/defense/assets", dependencies=[Depends(require_api_token)])
 async def list_defense_assets(
     request: Request,
+    master_passphrase: str | None = Header(
+        default=None, alias="X-Friday-Master-Passphrase"
+    ),
+    speaker_token: str | None = Header(
+        default=None, alias="X-Friday-Speaker-Token"
+    ),
 ) -> dict[str, Any]:
     _enforce_defense_rate_limit()
+    await _run_cognitive_io(
+        request,
+        _require_defense_master,
+        request,
+        speaker_token,
+        master_passphrase,
+    )
     registry, _, _ = _defense_services(request)
     return {"assets": await _run_cognitive_io(request, registry.list_assets)}
 
@@ -1619,6 +2328,121 @@ async def stage_tool_proposal(
     }
 
 
+@app.get("/api/tool-maker/manifest", dependencies=[Depends(require_api_token)])
+async def get_tool_manifest(request: Request) -> dict[str, Any]:
+    from app.tool_maker import ToolMaker
+    return ToolMaker._read_manifest()
+
+
+@app.post("/api/tool-maker/quarantine", dependencies=[Depends(require_api_token)])
+async def quarantine_tool_endpoint(
+    payload: ToolQuarantineRequest,
+    request: Request,
+    speaker_token: str | None = Header(default=None, alias="X-Friday-Speaker-Token"),
+) -> dict[str, Any]:
+    _require_master_speaker(request, speaker_token)
+    await asyncio.to_thread(_require_master, payload.master_passphrase)
+    _audit_master_event("tool_quarantine", "authorized", f"Quarantine tool {payload.tool_name}")
+    agent = _agent(request)
+    msg = agent.quarantine_tool(payload.tool_name, payload.reason)
+    return {"status": "quarantined", "tool_name": payload.tool_name, "message": msg}
+
+
+@app.post("/api/tool-maker/rollback", dependencies=[Depends(require_api_token)])
+async def rollback_tool_endpoint(
+    payload: ToolRollbackRequest,
+    request: Request,
+    speaker_token: str | None = Header(default=None, alias="X-Friday-Speaker-Token"),
+) -> dict[str, Any]:
+    _require_master_speaker(request, speaker_token)
+    await asyncio.to_thread(_require_master, payload.master_passphrase)
+    _audit_master_event("tool_rollback", "authorized", f"Rollback tool {payload.tool_name}")
+    agent = _agent(request)
+    msg = agent.rollback_dynamic_tool(payload.tool_name, payload.target_status)
+    return {"status": "rolled_back", "tool_name": payload.tool_name, "target_status": payload.target_status, "message": msg}
+
+
+@app.post("/api/tool-maker/deploy", dependencies=[Depends(require_api_token)])
+async def deploy_tool_endpoint(
+    payload: ToolDeployRequest,
+    request: Request,
+    speaker_token: str | None = Header(default=None, alias="X-Friday-Speaker-Token"),
+) -> dict[str, Any]:
+    _require_master_speaker(request, speaker_token)
+    await asyncio.to_thread(_require_master, payload.master_passphrase)
+    _audit_master_event("tool_deploy", "authorized", f"Deploy tool {payload.tool_name}")
+    agent = _agent(request)
+    msg = agent.deploy_tool_proposal(payload.tool_name, payload.master_passphrase)
+    return {"status": "deployed", "tool_name": payload.tool_name, "message": msg}
+
+
+@app.post("/api/tool-maker/detect-missing", dependencies=[Depends(require_api_token)])
+async def detect_missing_capability_endpoint(
+    payload: MissingCapabilityRequest,
+    request: Request,
+) -> dict[str, Any]:
+    agent = _agent(request)
+    return agent.detect_missing_capability(payload.capability)
+
+
+# ── SELF-IMPROVEMENT & ROLLBACK ENDPOINTS ───────────────────────────────────────
+
+@app.get("/api/self-improvement/metrics", dependencies=[Depends(require_api_token)])
+async def get_self_improvement_metrics(request: Request) -> dict[str, Any]:
+    engine = getattr(request.app.state, "self_improvement", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Self-improvement engine is unavailable.")
+    return engine.assess_performance().as_dict()
+
+
+@app.get("/api/self-improvement/config", dependencies=[Depends(require_api_token)])
+async def get_self_improvement_config(request: Request) -> dict[str, Any]:
+    engine = getattr(request.app.state, "self_improvement", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Self-improvement engine is unavailable.")
+    return {
+        "version": engine.current_version,
+        "config": engine.current_config.as_dict(),
+        "history_count": len(engine.config_history),
+    }
+
+
+@app.post("/api/self-improvement/evaluate", dependencies=[Depends(require_api_token)])
+async def evaluate_self_improvement(request: Request) -> dict[str, Any]:
+    engine = getattr(request.app.state, "self_improvement", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Self-improvement engine is unavailable.")
+    return engine.evaluate_adaptation()
+
+
+@app.post("/api/self-improvement/feedback", dependencies=[Depends(require_api_token)])
+async def record_proactive_feedback_endpoint(
+    payload: ProactiveFeedbackRequest,
+    request: Request,
+) -> dict[str, Any]:
+    agent = _agent(request)
+    return agent.record_proactive_feedback(
+        event_id=payload.event_id,
+        accepted=payload.accepted,
+        feedback=payload.feedback,
+    )
+
+
+@app.post("/api/self-improvement/rollback", dependencies=[Depends(require_api_token)])
+async def rollback_self_improvement_endpoint(
+    payload: SelfImprovementRollbackRequest,
+    request: Request,
+    speaker_token: str | None = Header(default=None, alias="X-Friday-Speaker-Token"),
+) -> dict[str, Any]:
+    _require_master_speaker(request, speaker_token)
+    await asyncio.to_thread(_require_master, payload.master_passphrase)
+    _audit_master_event("self_improvement_rollback", "authorized", f"Rollback configuration: {payload.reason}")
+    engine = getattr(request.app.state, "self_improvement", None)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Self-improvement engine is unavailable.")
+    return engine.rollback_configuration(reason=payload.reason)
+
+
 def _require_master(passphrase: str | None) -> None:
     try:
         access_control.require_master_passphrase(passphrase)
@@ -2123,6 +2947,9 @@ async def telemetry_socket(websocket: WebSocket) -> None:
         return
     bridge: WebPlayerBridge = websocket.app.state.bridge
     await bridge.connect(websocket)
+    proactive_router = getattr(websocket.app.state, "proactive_router", None)
+    if proactive_router is not None:
+        proactive_router.register_client(websocket, "web")
     title = confirm_gate.pending_title()
     pending = bridge.pending_confirmation
     if title and pending and pending["title"] == title:
@@ -2135,7 +2962,11 @@ async def telemetry_socket(websocket: WebSocket) -> None:
             if message == "ping":
                 await websocket.send_text('{"type":"pong"}')
     except WebSocketDisconnect:
+        pass
+    finally:
         bridge.disconnect(websocket)
+        if proactive_router is not None:
+            proactive_router.unregister_client(websocket)
 
 
 @app.websocket("/ws/audio")
@@ -2289,10 +3120,23 @@ async def live_audio_socket(websocket: WebSocket) -> None:
             await websocket.close(code=4400, reason="Invalid authentication context")
             return
 
-        async with agent.live_session(
-            speaker_token=speaker_token,
-            master_passphrase=master_passphrase,
-        ) as (session, speaker):
+        client_type = handshake["client"]
+        live_kwargs = {
+            "speaker_token": speaker_token,
+            "master_passphrase": master_passphrase,
+        }
+        live_params = inspect.signature(agent.live_session).parameters
+        if client_type != "web" and ("client_type" in live_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in live_params.values())):
+            live_kwargs["client_type"] = client_type
+
+        async with agent.live_session(**live_kwargs) as (session, speaker):
+            setattr(session, "client_type", client_type)
+            scheduler_ref = getattr(websocket.app.state, "scheduler", None)
+            if scheduler_ref is not None:
+                scheduler_ref.register_socket(websocket)
+            proactive_router = getattr(agent, "proactive_router", None)
+            if proactive_router is not None:
+                proactive_router.register_client(websocket, client_type)
             await websocket.send_json({
                 "type": "ready",
                 "client": handshake["client"],
@@ -2312,6 +3156,8 @@ async def live_audio_socket(websocket: WebSocket) -> None:
             })
             total_audio_bytes = 0
             tool_calls_in_turn = 0
+            turn_user_text: list[str] = []
+            turn_model_text: list[str] = []
 
             async def receive_live_responses() -> None:
                 nonlocal tool_calls_in_turn
@@ -2322,6 +3168,7 @@ async def live_audio_socket(websocket: WebSocket) -> None:
                             content, "input_transcription", None
                         )
                         if getattr(input_transcription, "text", None):
+                            turn_user_text.append(input_transcription.text)
                             await websocket.send_json({
                                 "type": "input_transcription",
                                 "text": input_transcription.text,
@@ -2330,9 +3177,20 @@ async def live_audio_socket(websocket: WebSocket) -> None:
                             content, "output_transcription", None
                         )
                         if getattr(output_transcription, "text", None):
+                            o_text = output_transcription.text
+                            if is_satellite:
+                                clean_o = strip_visual_tags(o_text)
+                            else:
+                                transform_payload, clean_o = parse_visual_transform_tag(o_text)
+                                if transform_payload:
+                                    await websocket.send_json({
+                                        "type": "UPDATE_VISUAL_TRANSFORM",
+                                        "payload": transform_payload,
+                                    })
+                            turn_model_text.append(clean_o)
                             await websocket.send_json({
                                 "type": "output_transcription",
-                                "text": output_transcription.text,
+                                "text": clean_o,
                             })
                         model_turn = getattr(content, "model_turn", None)
                         for part in getattr(model_turn, "parts", None) or []:
@@ -2345,14 +3203,41 @@ async def live_audio_socket(websocket: WebSocket) -> None:
                                 })
                                 await websocket.send_bytes(bytes(audio_data))
                             if getattr(part, "text", None):
+                                p_text = part.text
+                                if is_satellite:
+                                    clean_p = strip_visual_tags(p_text)
+                                else:
+                                    transform_payload, clean_p = parse_visual_transform_tag(p_text)
+                                    if transform_payload:
+                                        await websocket.send_json({
+                                            "type": "UPDATE_VISUAL_TRANSFORM",
+                                            "payload": transform_payload,
+                                        })
+                                turn_model_text.append(clean_p)
                                 await websocket.send_json({
                                     "type": "text",
-                                    "text": part.text,
+                                    "text": clean_p,
                                 })
                         if getattr(content, "interrupted", False):
                             await websocket.send_json({"type": "interrupted"})
                         if getattr(content, "turn_complete", False):
                             tool_calls_in_turn = 0
+                            u_str = " ".join(turn_user_text).strip()
+                            m_str = " ".join(turn_model_text).strip()
+                            turn_user_text.clear()
+                            turn_model_text.clear()
+                            if u_str or m_str:
+                                s_role = speaker.get("role", "GUEST") if speaker else "GUEST"
+                                s_name = speaker.get("name", "Speaker") if speaker else "Speaker"
+                                record_fn = getattr(agent, "record_chat_turn", None)
+                                if callable(record_fn):
+                                    record_fn(
+                                        speaker_role=s_role,
+                                        speaker_name=s_name,
+                                        user_text=u_str,
+                                        assistant_text=m_str,
+                                        session_id=handshake.get("session_id", "live_session"),
+                                    )
                             await websocket.send_json({"type": "turn_complete"})
 
                     tool_call = getattr(live_response, "tool_call", None)
@@ -2373,12 +3258,19 @@ async def live_audio_socket(websocket: WebSocket) -> None:
                                     result = "Tool arguments must be a JSON object."
                                 else:
                                     tool_calls_in_turn += 1
+                                    dispatch_kwargs = {
+                                        "speaker_token": speaker_token,
+                                        "master_passphrase": master_passphrase,
+                                    }
+                                    dispatch_params = inspect.signature(agent.dispatch_live_tool).parameters
+                                    if client_type != "web" and ("client_type" in dispatch_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in dispatch_params.values())):
+                                        dispatch_kwargs["client_type"] = client_type
+
                                     try:
                                         result = await agent.dispatch_live_tool(
                                             name,
                                             arguments,
-                                            speaker_token=speaker_token,
-                                            master_passphrase=master_passphrase,
+                                            **dispatch_kwargs,
                                         )
                                     except Exception as exc:
                                         _LOG.exception(
@@ -2583,6 +3475,23 @@ async def live_audio_socket(websocket: WebSocket) -> None:
                             "detail": "Unsupported live control message.",
                         })
             finally:
+                if turn_user_text or turn_model_text:
+                    u_str = " ".join(turn_user_text).strip()
+                    m_str = " ".join(turn_model_text).strip()
+                    turn_user_text.clear()
+                    turn_model_text.clear()
+                    if u_str or m_str:
+                        s_role = speaker.get("role", "GUEST") if speaker else "GUEST"
+                        s_name = speaker.get("name", "Speaker") if speaker else "Speaker"
+                        record_fn = getattr(agent, "record_chat_turn", None)
+                        if callable(record_fn):
+                            record_fn(
+                                speaker_role=s_role,
+                                speaker_name=s_name,
+                                user_text=u_str,
+                                assistant_text=m_str,
+                                session_id=handshake.get("session_id", "live_session"),
+                            )
                 if input_task is not None and not input_task.done():
                     input_task.cancel()
                 response_task.cancel()
@@ -2590,6 +3499,10 @@ async def live_audio_socket(websocket: WebSocket) -> None:
                 if input_task is not None:
                     pending_tasks.append(input_task)
                 await asyncio.gather(*pending_tasks, return_exceptions=True)
+                if proactive_router is not None:
+                    proactive_router.unregister_client(websocket)
+                if scheduler_ref is not None:
+                    scheduler_ref.unregister_socket(websocket)
     except WebSocketDisconnect:
         return
     except Exception:
@@ -2624,3 +3537,59 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+
+@app.get("/api/scheduler/tasks", dependencies=[Depends(require_api_token)])
+async def list_scheduled_tasks(request: Request, include_completed: bool = Query(default=False)) -> list[dict[str, Any]]:
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is not None:
+        return scheduler.store.list_tasks(include_completed=include_completed)
+    from app.scheduler import TaskStore
+    return TaskStore().list_tasks(include_completed=include_completed)
+
+
+@app.post("/api/scheduler/tasks", dependencies=[Depends(require_api_token)])
+async def create_scheduled_task(payload: ScheduleTaskRequest, request: Request) -> dict[str, Any]:
+    from app.scheduler import schedule_reminder_task
+    try:
+        return schedule_reminder_task(
+            task_description=payload.task_description,
+            time_expression=payload.time_expression,
+            repeat_interval=payload.repeat_interval,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/scheduler/tasks/{task_id}", dependencies=[Depends(require_api_token)])
+async def delete_scheduled_task(task_id: str, request: Request) -> dict[str, Any]:
+    scheduler = getattr(request.app.state, "scheduler", None)
+    from app.scheduler import TaskStore
+    store = scheduler.store if scheduler is not None else TaskStore()
+    deleted = store.delete_task(task_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return {"status": "deleted", "task_id": task_id}
+
+
+# ------------------------------------------------------------------------------
+# Network Security Lab (Defensive Local Network Assessment)
+# ------------------------------------------------------------------------------
+from app.network_lab.router import router as network_lab_router
+
+app.include_router(network_lab_router)
+
+# ------------------------------------------------------------------------------
+# Self-Coding & Maintenance (Controlled Staging, AST Validation & Deployment)
+# ------------------------------------------------------------------------------
+from app.self_coding.router import router as self_coding_router
+
+app.include_router(self_coding_router)
+
+# ------------------------------------------------------------------------------
+# Universal AI Agent Ecosystem (Registry, Factory, Isolated Runtime, Vault)
+# ------------------------------------------------------------------------------
+from app.agent_ecosystem.router import router as agent_ecosystem_router
+
+app.include_router(agent_ecosystem_router)
+
+

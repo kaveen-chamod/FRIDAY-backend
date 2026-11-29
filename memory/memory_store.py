@@ -183,12 +183,47 @@ def save_snapshot(path: Path, data: dict[str, Any]) -> None:
     if not isinstance(data, dict):
         return
     db_path = database_path(Path(path))
-    records = [dict(row) for row in data.get("memories", []) if isinstance(row, dict) and row.get("id")]
+    seen_records: dict[str, dict[str, Any]] = {}
+    records = []
+    conflicts = [dict(row) for row in data.get("conflicts", []) if isinstance(row, dict) and row.get("id")]
+    for row in data.get("memories", []):
+        if isinstance(row, dict) and row.get("id"):
+            rid = str(row["id"])
+            if rid not in seen_records:
+                seen_records[rid] = dict(row)
+                records.append(seen_records[rid])
+            else:
+                existing = seen_records[rid]
+                is_identical = (
+                    existing.get("content") == row.get("content")
+                    and existing.get("source") == row.get("source")
+                    and existing.get("verification_status") == row.get("verification_status")
+                    and existing.get("privacy_class") == row.get("privacy_class")
+                )
+                if not is_identical:
+                    import hashlib
+                    conflict_hash = hashlib.sha256(
+                        f"{rid}:{row.get('content','')}:{row.get('source','')}".encode("utf-8")
+                    ).hexdigest()[:10]
+                    conflict_id = f"{rid}:conflict:{conflict_hash}"
+                    conflict_rec = dict(row)
+                    conflict_rec["id"] = conflict_id
+                    conflict_rec["status"] = "disputed"
+                    if conflict_id not in seen_records:
+                        seen_records[conflict_id] = conflict_rec
+                        records.append(conflict_rec)
+                        conflicts.append({
+                            "id": f"conflict:{rid}:{conflict_hash}",
+                            "memory_a": rid,
+                            "memory_b": conflict_id,
+                            "status": "unresolved",
+                            "resolution": f"Preserved snapshot duplicate conflict for {rid}",
+                            "created_at": datetime.now().isoformat(),
+                        })
     links = [dict(row) for row in data.get("memory_links", []) if isinstance(row, dict)]
     audits = [dict(row) for row in data.get("memory_audit", []) if isinstance(row, dict)]
     usage = [dict(row) for row in data.get("memory_usage", []) if isinstance(row, dict)]
     entities = [dict(row) for row in data.get("entities", []) if isinstance(row, dict) and row.get("id")]
-    conflicts = [dict(row) for row in data.get("conflicts", []) if isinstance(row, dict) and row.get("id")]
     private_classes = {"sensitive", "secret", "restricted"}
     private_entity_ids = {str(row.get("entity_id", "")) for row in records
                           if str(row.get("privacy_class", "personal")).casefold() in private_classes
@@ -236,10 +271,11 @@ def save_snapshot(path: Path, data: dict[str, Any]) -> None:
                 if str(item.get("privacy_class", "personal")) not in {"sensitive", "secret", "restricted", "local_only"}:
                     conn.execute("INSERT INTO memory_fts5(memory_id,content,project,source) VALUES(?,?,?,?)",
                                  (str(item["id"]), content, str(item.get("project", "")), str(item.get("source", ""))))
+            valid_memory_ids = {str(r.get("id")) for r in records if r.get("id")}
             conn.execute("DELETE FROM links")
             for row in links:
                 src, dst = str(row.get("source_id", "")), str(row.get("target_id", ""))
-                if src and dst and src != dst:
+                if src and dst and src != dst and src in valid_memory_ids and dst in valid_memory_ids:
                     conn.execute("INSERT OR IGNORE INTO links VALUES(?,?,?,?,?,?)",
                                  (src, dst, str(row.get("relation", "related_to")),
                                   float(row.get("weight", 1) or 1), row.get("created_at"),
@@ -268,7 +304,7 @@ def save_snapshot(path: Path, data: dict[str, Any]) -> None:
             conn.execute("DELETE FROM conflicts")
             for row in conflicts:
                 a, b = str(row.get("memory_a", "")), str(row.get("memory_b", ""))
-                if a and b and a != b:
+                if a and b and a != b and a in valid_memory_ids and b in valid_memory_ids:
                     conn.execute("INSERT OR REPLACE INTO conflicts VALUES(?,?,?,?,?,?)",
                                  (str(row["id"]), a, b, str(row.get("status", "unresolved")),
                                   row.get("resolution"), str(row.get("created_at") or datetime.now().isoformat())))

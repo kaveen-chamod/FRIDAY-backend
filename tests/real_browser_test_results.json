@@ -1,0 +1,58 @@
+{
+  "browser": "Google Chrome (Real Headless via Playwright)",
+  "tests": {
+    "track_cleanup": "PASS",
+    "audiocontext_reuse": "PASS",
+    "backend_voice_event_exchange": "PASS"
+  },
+  "measurements": {
+    "cold_start": {
+      "click_to_gum_ms": 314.6,
+      "click_to_ws_ready_ms": 1830.9,
+      "click_to_first_frame_ms": 1880.1,
+      "binary_frames_sent": 39
+    }
+  },
+  "cycles": [
+    {
+      "cycle": 1,
+      "gum_time_ms": 34.6,
+      "first_frame_ms": 81.3,
+      "audio_contexts": 2,
+      "live_tracks": 1
+    },
+    {
+      "cycle": 2,
+      "gum_time_ms": 22.8,
+      "first_frame_ms": 65.9,
+      "audio_contexts": 2,
+      "live_tracks": 1
+    },
+    {
+      "cycle": 3,
+      "gum_time_ms": 30.4,
+      "first_frame_ms": 77.9,
+      "audio_contexts": 2,
+      "live_tracks": 1
+    },
+    {
+      "cycle": 4,
+      "gum_time_ms": 28,
+      "first_frame_ms": 71.2,
+      "audio_contexts": 2,
+      "live_tracks": 1
+    },
+    {
+      "cycle": 5,
+      "gum_time_ms": 20.9,
+      "first_frame_ms": 71.1,
+      "audio_contexts": 2,
+      "live_tracks": 1
+    }
+  ],
+  "errors_tested": {
+    "NotAllowedError": "PASS (Handled gracefully, UI reset)",
+    "NotFoundError": "PASS (Handled gracefully, UI reset)"
+  },
+  "passed": true
+}

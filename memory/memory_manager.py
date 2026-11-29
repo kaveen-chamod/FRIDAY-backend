@@ -1,15 +1,40 @@
+import copy
 import json
+import logging
 import re
 import subprocess
 import hashlib
 import hmac
 import os
 import shutil
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 from threading import Lock
 from pathlib import Path
 import sys
 import uuid
+
+_LOG = logging.getLogger("friday.memory")
+
+NON_EVICTABLE_PERSISTENCE_KEYS = {
+    "memories",
+    "memory_links",
+    "memory_audit",
+    "memory_usage",
+    "entities",
+    "conflicts",
+}
+
+PROTECTED_RETENTION_CLASSES = {
+    "safety",
+    "legal",
+    "user_instruction",
+    "system_capability",
+    "capability",
+}
+
+_batch_sync_local = threading.local()
 
 
 def get_base_dir() -> Path:
@@ -75,6 +100,11 @@ def _empty_memory() -> dict:
     }
 
 def load_memory() -> dict:
+    in_batch = getattr(_batch_sync_local, "in_batch", False)
+    pending = getattr(_batch_sync_local, "pending_memory", None)
+    if in_batch and pending is not None:
+        return copy.deepcopy(pending)
+
     with _lock:
         try:
             from memory.memory_store import load_snapshot, save_snapshot
@@ -82,6 +112,14 @@ def load_memory() -> dict:
             if stored is not None:
                 return _migrate_memory_data(stored)
             if not MEMORY_PATH.exists():
+                try:
+                    from memory.persistence import get_persistence_store
+                    cloud_snapshot = get_persistence_store().load_memory_snapshot()
+                    if cloud_snapshot and isinstance(cloud_snapshot, dict):
+                        save_snapshot(MEMORY_PATH, cloud_snapshot)
+                        return _migrate_memory_data(cloud_snapshot)
+                except Exception:
+                    pass
                 return _empty_memory()
             data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -108,12 +146,19 @@ def load_memory() -> dict:
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
     for cat, items in memory.items():
-        if not isinstance(items, dict):
+        if not isinstance(items, dict) or cat in NON_EVICTABLE_PERSISTENCE_KEYS:
             continue
         for key, entry in items.items():
-            if isinstance(entry, dict) and "value" in entry:
+            if isinstance(entry, dict):
                 entries.append((cat, key, entry))
+            else:
+                entries.append((cat, key, {"value": str(entry), "updated": "0000-00-00"}))
     return entries
+
+
+def _evictable_dict_payload(memory: dict) -> dict:
+    """Extract key-value dictionary state for memory budgeting, excluding normalized SQLite tables."""
+    return {k: v for k, v in memory.items() if k not in NON_EVICTABLE_PERSISTENCE_KEYS}
 
 
 # Set by main.py so a trim can reach the activity log. Deleting something a
@@ -128,34 +173,86 @@ def set_trim_notifier(fn) -> None:
 
 
 def _trim_to_limit(memory: dict) -> dict:
-    if len(json.dumps(memory, ensure_ascii=False)) <= MEMORY_MAX_CHARS:
+    dict_payload = _evictable_dict_payload(memory)
+    current_dict_size = len(json.dumps(dict_payload, ensure_ascii=False))
+    if current_dict_size <= MEMORY_MAX_CHARS:
         return memory
-    protected_pairs = {(str(row.get("legacy_category", "")), str(row.get("legacy_key", "")))
-                       for row in memory.get("memories", []) if isinstance(row, dict)
-                       and (row.get("pinned") or row.get("retention_class") in {"safety", "legal", "user_instruction"})}
-    entries = [entry for entry in _all_entries(memory)
-               if (entry[0], entry[1]) not in protected_pairs]
-    entries.sort(key=lambda t: t[2].get("updated", "0000-00-00"))
+
+    # 1. Determine protected pairs from normalized memories and dictionary metadata
+    protected_pairs = {
+        (str(row.get("legacy_category", "")), str(row.get("legacy_key", "")))
+        for row in memory.get("memories", [])
+        if isinstance(row, dict)
+        and (row.get("pinned") or row.get("retention_class") in PROTECTED_RETENTION_CLASSES)
+    }
+    for cat, key, entry in _all_entries(memory):
+        if isinstance(entry, dict) and (
+            entry.get("pinned")
+            or entry.get("retention_class") in PROTECTED_RETENTION_CLASSES
+        ):
+            protected_pairs.add((cat, key))
+
+    # 2. Partition into protected and evictable entries
+    evictable_entries = [
+        entry for entry in _all_entries(memory)
+        if (entry[0], entry[1]) not in protected_pairs
+    ]
+    protected_entries = [
+        entry for entry in _all_entries(memory)
+        if (entry[0], entry[1]) in protected_pairs
+    ]
+
+    evictable_size = sum(len(json.dumps(e[2], ensure_ascii=False)) for e in evictable_entries)
+    protected_size = sum(len(json.dumps(e[2], ensure_ascii=False)) for e in protected_entries)
+
+    # 3. Sort evictable entries by updated ascending (oldest first)
+    evictable_entries.sort(
+        key=lambda t: t[2].get("updated", "0000-00-00") if isinstance(t[2], dict) else "0000-00-00"
+    )
     dropped = []
-    for cat, key, _ in entries:
-        if len(json.dumps(memory, ensure_ascii=False)) <= MEMORY_MAX_CHARS:
+
+    # 4. Evict unprotected entries until within budget or evictable pool exhausted
+    for cat, key, _ in evictable_entries:
+        if len(json.dumps(_evictable_dict_payload(memory), ensure_ascii=False)) <= MEMORY_MAX_CHARS:
             break
-        del memory[cat][key]
-        dropped.append(f"{cat}/{key}")
-        print(f"[Memory] Trimmed {cat}/{key}")
+        if cat in memory and isinstance(memory[cat], dict) and key in memory[cat]:
+            del memory[cat][key]
+            dropped.append(f"{cat}/{key}")
+            print(f"[Memory] Trimmed {cat}/{key}")
+
+    # 5. Evict unprotected episodes if still exceeding budget
     episodes = memory.get("episodes", [])
     if isinstance(episodes, list):
         kept = []
-        protected_ids = {str(row.get("id", "")) for row in memory.get("memories", [])
-                         if isinstance(row, dict) and (row.get("pinned") or row.get("retention_class")
-                         in {"safety", "legal", "user_instruction"})}
-        for index, old in enumerate(episodes):
-            if (len(json.dumps(memory, ensure_ascii=False)) > MEMORY_MAX_CHARS
-                    and isinstance(old, dict) and str(old.get("id", "")) not in protected_ids):
+        protected_ids = {
+            str(row.get("id", ""))
+            for row in memory.get("memories", [])
+            if isinstance(row, dict)
+            and (row.get("pinned") or row.get("retention_class") in PROTECTED_RETENTION_CLASSES)
+        }
+        for old in episodes:
+            if (
+                len(json.dumps(_evictable_dict_payload(memory), ensure_ascii=False)) > MEMORY_MAX_CHARS
+                and isinstance(old, dict)
+                and str(old.get("id", "")) not in protected_ids
+            ):
                 dropped.append("episodes/oldest")
                 continue
             kept.append(old)
         memory["episodes"] = kept
+
+    # 6. Safe diagnostics (never logs sensitive record content)
+    final_dict_size = len(json.dumps(_evictable_dict_payload(memory), ensure_ascii=False))
+    budget_exceeded = final_dict_size > MEMORY_MAX_CHARS
+    _LOG.info(
+        "[MemoryBudget] Evictable dict size: %d, Protected size: %d, Budget: %d, Trimmed: %d, Exceeded: %s",
+        evictable_size,
+        protected_size,
+        MEMORY_MAX_CHARS,
+        len(dropped),
+        budget_exceeded,
+    )
+
     if dropped and _trim_notifier:
         try:
             _trim_notifier(
@@ -166,13 +263,64 @@ def _trim_to_limit(memory: dict) -> dict:
             pass
     return memory
 
-def save_memory(memory: dict) -> None:
+
+@contextmanager
+def batch_memory_sync():
+    """
+    Scoped context manager that consolidates memory persistence during batch operations.
+
+    Guarantees:
+    - Thread-local scope: does NOT affect other threads or global application state.
+    - Suppresses intermediate synchronous remote snapshots and local disk flushes during the batch.
+    - Accumulates modifications in thread-local pending memory so load_memory() sees consistent state.
+    - Supports re-entrant nesting via depth counter.
+    - Upon clean exit of outermost batch, executes exactly one final consolidated save_memory() and snapshot persistence.
+    - Upon exception, safely flushes any pending modified state in a finally block so no data is lost.
+    """
+    depth = getattr(_batch_sync_local, "depth", 0)
+    _batch_sync_local.depth = depth + 1
+    if depth == 0:
+        _batch_sync_local.in_batch = True
+        _batch_sync_local.pending_memory = None
+        _batch_sync_local.dirty = False
+    try:
+        yield
+    finally:
+        current_depth = getattr(_batch_sync_local, "depth", 1) - 1
+        _batch_sync_local.depth = max(0, current_depth)
+        if current_depth <= 0:
+            in_batch = getattr(_batch_sync_local, "in_batch", False)
+            pending = getattr(_batch_sync_local, "pending_memory", None)
+            dirty = getattr(_batch_sync_local, "dirty", False)
+            _batch_sync_local.in_batch = False
+            _batch_sync_local.pending_memory = None
+            _batch_sync_local.dirty = False
+            if in_batch and dirty and pending is not None:
+                save_memory(pending, force_remote_snapshot=True)
+
+
+def save_memory(memory: dict, force_remote_snapshot: bool = False) -> None:
     if not isinstance(memory, dict):
         return
     memory = _trim_to_limit(memory)
+
+    in_batch = getattr(_batch_sync_local, "in_batch", False)
+    if in_batch and not force_remote_snapshot:
+        with _lock:
+            from memory.memory_store import save_snapshot
+            save_snapshot(MEMORY_PATH, memory)
+            _batch_sync_local.pending_memory = memory
+            _batch_sync_local.dirty = True
+        return
+
     with _lock:
         from memory.memory_store import save_snapshot
         save_snapshot(MEMORY_PATH, memory)
+        try:
+            from memory.persistence import get_persistence_store
+            get_persistence_store().save_memory_snapshot(memory)
+        except Exception:
+            pass
 
 
 def _create_migration_backup(path: Path) -> Path:
@@ -324,12 +472,14 @@ def _migrate_memory_data(data: dict) -> dict:
 
     audit = [row for row in upgraded.get("memory_audit", []) if isinstance(row, dict)]
     audited_ids = {str(row.get("memory_id", "")) for row in audit}
-    for record in records:
-        memory_id = str(record.get("id", ""))
-        if memory_id and memory_id not in audited_ids:
-            audit.append({"id": str(uuid.uuid4()), "memory_id": memory_id,
-                          "action": "migration_import", "actor": "system",
-                          "at": now, "why": "legacy data imported as unverified memory"})
+    if int(data.get("schema_version", 0) or 0) < MEMORY_SCHEMA_VERSION:
+        for record in records:
+            memory_id = str(record.get("id", ""))
+            if memory_id and memory_id not in audited_ids:
+                audited_ids.add(memory_id)
+                audit.append({"id": str(uuid.uuid4()), "memory_id": memory_id,
+                              "action": "migration_import", "actor": "system",
+                              "at": now, "why": "legacy data imported as unverified memory"})
     upgraded.update({
         "schema_version": MEMORY_SCHEMA_VERSION,
         "memories": records,
@@ -385,13 +535,23 @@ def add_memory_record(record: dict, *, actor: str = "system", reason: str = "enc
     previous = next((row for row in records if str(row.get("id")) == str(item["id"])), None)
     if previous and not can_supersede(item, previous):
         original_id = str(item["id"])
-        item["id"] = f"{original_id}:disputed:{hashlib.sha256(item['content'].encode('utf-8')).hexdigest()[:10]}"
+        disputed_id = f"{original_id}:disputed:{hashlib.sha256(item['content'].encode('utf-8')).hexdigest()[:10]}"
+        item["id"] = disputed_id
         item["status"] = "disputed"
-        previous = None
+        # Check whether the deterministic disputed ID already exists before creating a duplicate
+        existing_disputed = next((row for row in records if str(row.get("id")) == disputed_id), None)
+        if existing_disputed:
+            previous = existing_disputed
+        else:
+            previous = None
     if previous:
         old_history = list(previous.get("source_history", []))
         item = {**previous, **item}
         item["source_history"] = (old_history + [new_history])[-40:]
+        for idx, row in enumerate(records):
+            if str(row.get("id")) == str(item["id"]):
+                records[idx] = item
+                break
     else:
         # Resolve project aliases to a stable local entity id.
         project = str(item.get("project", "")).strip()
@@ -433,7 +593,11 @@ def add_memory_record(record: dict, *, actor: str = "system", reason: str = "enc
                 _append_audit(memory, str(item["id"]), "conflict_opened", actor,
                               f"conflicts with memory {old.get('id')}")
                 break
-        records.append(item)
+        dup_idx = next((i for i, row in enumerate(records) if str(row.get("id")) == str(item["id"])), None)
+        if dup_idx is not None:
+            records[dup_idx] = item
+        else:
+            records.append(item)
     memory["memories"] = records[-2000:]
     _append_audit(memory, str(item["id"]), "create" if previous is None else "update", actor, reason)
     save_memory(memory)
@@ -448,7 +612,8 @@ def _append_audit(memory: dict, memory_id: str, action: str, actor: str, reason:
              "action": action, "actor": str(actor)[:40],
              "at": datetime.now().isoformat(timespec="seconds"),
              "why": str(reason)[:180]}
-    event["previous_hash"] = str(events[-1].get("hmac", "")) if events and isinstance(events[-1], dict) else ""
+    signed_events = [e for e in events if isinstance(e, dict) and e.get("hmac")]
+    event["previous_hash"] = str(signed_events[-1].get("hmac", "")) if signed_events else ""
     try:
         event["hmac"] = _audit_signature(event)
     except OSError as exc:
@@ -589,31 +754,48 @@ def _recursive_update(target: dict, updates: dict) -> bool:
             new_val  = _truncate_value(str(value["value"] if isinstance(value, dict) else value))
             entry    = {"value": new_val, "updated": datetime.now().strftime("%Y-%m-%d")}
             existing = target.get(key, {})
-            if not isinstance(existing, dict) or existing.get("value") != new_val:
+
+            # 1. Apply explicitly supplied metadata
+            if isinstance(value, dict):
+                if "pinned" in value and value["pinned"] is not None:
+                    entry["pinned"] = bool(value["pinned"])
+                if "retention_class" in value and value["retention_class"] is not None:
+                    entry["retention_class"] = str(value["retention_class"])
+
+            # 2. Preserve existing metadata when not explicitly overridden
+            if isinstance(existing, dict):
+                if "pinned" in existing and "pinned" not in entry:
+                    entry["pinned"] = bool(existing["pinned"])
+                if "retention_class" in existing and "retention_class" not in entry:
+                    entry["retention_class"] = str(existing["retention_class"])
+
+            # 3. Detect change and update target
+            if not isinstance(existing, dict) or existing != entry:
                 target[key] = entry
                 changed = True
     return changed
 
 
-def update_memory(memory_update: dict, *, source: str = "observed") -> dict:
+def update_memory(memory_update: dict, *, source: str = "observed", create_semantic_record: bool = True) -> dict:
     if not isinstance(memory_update, dict) or not memory_update:
         return load_memory()
     memory = load_memory()
     if _recursive_update(memory, memory_update):
         save_memory(memory)
-        for category, key, value in _iter_memory_values(memory_update):
-            text = str(value).strip()
-            if text:
-                add_memory_record({
-                    "id": f"semantic:{category}:{key}"[:180], "type": "semantic",
-                    "content": f"{key}: {text}", "source": source,
-                    "confidence": .95 if source == "user_stated" else .35,
-                    "verification_status": "user_confirmed" if source == "user_stated" else "unverified",
-                    "last_verified_at": datetime.now().isoformat(timespec="seconds") if source == "user_stated" else None,
-                    "legacy_category": category, "legacy_key": key,
-                }, actor="user" if source == "user_stated" else "system",
-                    reason="semantic memory updated")
-        print(f"[Memory] Saved: {list(memory_update.keys())}")
+        if create_semantic_record:
+            for category, key, value in _iter_memory_values(memory_update):
+                text = str(value).strip()
+                if text:
+                    add_memory_record({
+                        "id": f"semantic:{category}:{key}"[:180], "type": "semantic",
+                        "content": f"{key}: {text}", "source": source,
+                        "confidence": .95 if source == "user_stated" else .35,
+                        "verification_status": "user_confirmed" if source == "user_stated" else "unverified",
+                        "last_verified_at": datetime.now().isoformat(timespec="seconds") if source == "user_stated" else None,
+                        "legacy_category": category, "legacy_key": key,
+                    }, actor="user" if source == "user_stated" else "system",
+                        reason="semantic memory updated")
+        _LOG.debug("[Memory] Saved: %s", list(memory_update.keys()))
     return load_memory()
 
 

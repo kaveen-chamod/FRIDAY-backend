@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.functions.contacts import GetContactsRequest
 from telethon.tl.types import UpdatePhoneCall, UpdatePhoneCallSignalingData
 
 from app.telegram_voice.call_manager import CallManager
@@ -122,6 +123,17 @@ class TelegramVoiceClient:
                 )
                 self._running = True
 
+                # Populate in-memory StringSession entity cache (dialogs + contacts)
+                # so outbound calls after restart immediately find peer access_hashes.
+                try:
+                    await self._client.get_dialogs(limit=100)
+                except Exception as warm_exc:
+                    _LOG.debug("Initial get_dialogs entity warmup skipped: %s", warm_exc)
+                try:
+                    await self._client(GetContactsRequest(hash=0))
+                except Exception as contacts_exc:
+                    _LOG.debug("Initial GetContacts entity warmup skipped: %s", contacts_exc)
+
                 # Wire CallManager if not provided, or attach raw_client
                 if self.call_manager is None:
                     notifier = self.bot_notifier
@@ -142,6 +154,11 @@ class TelegramVoiceClient:
                 self._client.add_event_handler(
                     self._handle_raw_update,
                     events.Raw(types=(UpdatePhoneCall, UpdatePhoneCallSignalingData)),
+                )
+                # Listen for private incoming Telegram DMs so contacted third-party replies reach MASTER
+                self._client.add_event_handler(
+                    self._handle_incoming_dm,
+                    events.NewMessage(incoming=True),
                 )
 
                 # Start connection watchdog monitor
@@ -180,6 +197,36 @@ class TelegramVoiceClient:
                     await self.call_manager.handle_signaling_data(update)
                 except Exception as exc:
                     _LOG.error("Error dispatching UpdatePhoneCallSignalingData to CallManager: %s", exc)
+
+    async def _handle_incoming_dm(self, event: Any) -> None:
+        """Forward private Telegram DM replies from contacted third parties to CallManager."""
+        if not self.call_manager or not getattr(event, "is_private", False):
+            return
+        try:
+            sender_id = getattr(event, "sender_id", None)
+            if not isinstance(sender_id, int) or sender_id <= 0:
+                return
+            text = (
+                getattr(event, "raw_text", None)
+                or getattr(getattr(event, "message", None), "message", "")
+                or ""
+            )
+            if not str(text).strip():
+                return
+            sender_name = ""
+            if hasattr(event, "get_sender"):
+                try:
+                    sender = await event.get_sender()
+                    if sender is not None:
+                        first = str(getattr(sender, "first_name", "") or "").strip()
+                        last = str(getattr(sender, "last_name", "") or "").strip()
+                        uname = str(getattr(sender, "username", "") or "").strip()
+                        sender_name = " ".join(p for p in (first, last) if p) or (f"@{uname}" if uname else "")
+                except Exception:
+                    sender_name = ""
+            await self.call_manager.handle_incoming_dm_reply(sender_id, sender_name, str(text))
+        except Exception as exc:
+            _LOG.debug("Error handling incoming Userbot DM: %s", exc)
 
     def prepare_outbound_call(
         self,

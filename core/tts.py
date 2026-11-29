@@ -105,8 +105,9 @@ def _play_audio_bytes(audio_bytes: bytes) -> None:
 class EdgeTTSEngine:
     """Microsoft EdgeTTS – free, requires internet."""
 
-    def __init__(self, voice: str = "en-US-GuyNeural"):
+    def __init__(self, voice: str = "en-US-GuyNeural", rate: str = "-10%"):
         self.voice = voice
+        self.rate = rate
 
     def speak(self, text: str) -> None:
         loop = asyncio.new_event_loop()
@@ -119,7 +120,12 @@ class EdgeTTSEngine:
 
     async def _synth(self, text: str) -> bytes:
         import edge_tts
-        comm = edge_tts.Communicate(text, self.voice)
+        import re
+        voice = self.voice
+        # Dynamically route Sinhala Unicode text to Microsoft natural Sinhala voices
+        if re.search(r"[\u0D80-\u0DFF]", text):
+            voice = "si-LK-SameeraNeural" if ("male" in self.voice.lower() or "guy" in self.voice.lower()) else "si-LK-ThiliniNeural"
+        comm = edge_tts.Communicate(text, voice, rate=self.rate)
         buf  = bytearray()
         async for chunk in comm.stream():
             if chunk["type"] == "audio":

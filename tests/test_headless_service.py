@@ -30,7 +30,7 @@ class ExampleTool(BaseModule):
 
 class HeadlessServiceTests(unittest.TestCase):
     def test_api_exposes_required_rest_and_websocket_routes(self):
-        paths = {route.path for route in app.routes}
+        paths = {getattr(route, "path", "") for route in app.routes}
         self.assertTrue({
             "/api/chat-text",
             "/api/chat-voice",

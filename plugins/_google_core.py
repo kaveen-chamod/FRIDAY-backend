@@ -32,6 +32,7 @@ from pathlib import Path
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/calendar",
 ]
@@ -105,7 +106,7 @@ def get_credentials():
 def get_service(api_name: str, api_version: str):
     from googleapiclient.discovery import build
     creds = get_credentials()
-    return build(api_name, api_version, credentials=creds)
+    return build(api_name, api_version, credentials=creds, cache_discovery=False)
 
 
 def test_connection(values: dict | None = None):

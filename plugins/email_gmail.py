@@ -12,6 +12,7 @@ import base64
 from email.mime.text import MIMEText
 
 from plugins._google_core import get_service, is_authorized, test_connection
+from core import confirm as confirm_gate
 from core import injection_guard
 """Newly added security layer to prevent prompt injection attacks. 
 It sanitizes and wraps untrusted content fetched from Gmail before it is sent back to the model's context."""
@@ -60,6 +61,17 @@ def _send(to: str, subject: str, body: str) -> None:
     svc.users().messages().send(userId="me", body={"raw": raw}).execute()
 
 
+def _create_draft(to: str, subject: str, body: str) -> str:
+    svc = _svc()
+    msg = MIMEText(body)
+    if to:
+        msg["to"] = to
+    msg["subject"] = subject
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    res = svc.users().drafts().create(userId="me", body={"message": {"raw": raw}}).execute()
+    return str(res.get("id", ""))
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     if not is_authorized():
         return (
@@ -72,10 +84,21 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     try:
         if action == "unread_count":
             n = _unread_count()
+            if not n:
+                return "Inbox zero, sir."
+            recent_unread = _list_recent("is:unread", 5)
+            if not recent_unread:
+                return f"You have {n} unread email{'s' if n != 1 else ''}, sir."
+            preview_lines = [
+                f"{i + 1}. {m['subject']} (from {m['from']})"
+                for i, m in enumerate(recent_unread)
+            ]
             return (
-                f"You have {n} unread email{'s' if n != 1 else ''}, sir."
-                if n
-                else "Inbox zero, sir."
+                f"You have {n} unread email{'s' if n != 1 else ''}, sir. Latest unread:\n"
+                + injection_guard.wrap_untrusted(
+                    "\n".join(preview_lines),
+                    source="email_gmail",
+                )
             )
 
         if action in ("list", "search"):
@@ -122,6 +145,15 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                 )
             )
 
+        if action == "draft":
+            to = str(parameters.get("to", "")).strip()
+            subject = str(parameters.get("subject", "")).strip() or "(no subject)"
+            body = str(parameters.get("body", "")).strip()
+            if not body:
+                return "I need a draft message body to prepare an email draft, sir."
+            draft_id = _create_draft(to, subject, body)
+            return f"Prepared Gmail reply draft (id={draft_id or 'created'}) for '{subject}'. Review and confirm before sending."
+
         if action == "send":
             to = str(parameters.get("to", "")).strip()
             subject = (
@@ -136,8 +168,16 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                     "to send an email, sir."
                 )
 
-            _send(to, subject, body)
-            return f"Email sent to {to}, sir."
+            def _do_send() -> str:
+                _send(to, subject, body)
+                return f"Email sent to {to}, sir."
+
+            return confirm_gate.request(
+                key=f"sec-email_send_{to[:24]}",
+                title=f"Send Email to {to}",
+                detail=f"Subject: {subject}\nPreview: {body[:120]}",
+                run=_do_send,
+            )
 
         return f"I don't know how to '{action}' with email, sir."
 
@@ -158,7 +198,7 @@ PLUGIN = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "unread_count | list | search | send"},
+            "action": {"type": "STRING", "description": "unread_count | list | search | draft | send"},
             "query": {"type": "STRING", "description": (
                 "Gmail search query for list/search, e.g. 'from:alex' or "
                 "'subject:invoice'. Leave empty to list the most recent."

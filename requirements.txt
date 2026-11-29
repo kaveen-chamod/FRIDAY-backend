@@ -33,6 +33,8 @@ pygetwindow
 pillow>=10,<13
 opencv-python>=4.8,<5
 mss>=9,<11
+trimesh>=5.0.0
+scipy>=1.12.0
 
 # ── System, files & documents ─────────────────────────────────────────────────
 psutil>=5.9,<8
@@ -58,6 +60,8 @@ tinytuya
 
 # ── Cloud/headless integrations ──────────────────────────────────────────────
 python-telegram-bot>=21,<23
+telethon>=1.36.0,<2
+ntgcalls==3.0.7
 edge-tts>=6.1,<8
 
 # ── Windows-only (pip skips these automatically on macOS / Linux) ─────────────
@@ -111,3 +115,4 @@ twilio
 # audioop was removed from the standard library in Python 3.13; the phone handler
 # needs it for G.711 mu-law conversion and resampling.
 audioop-lts; python_version >= "3.13"
+tzdata>=2026.1

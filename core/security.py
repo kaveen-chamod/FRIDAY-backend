@@ -6,17 +6,12 @@ WHY THIS EXISTS
     `self._action_registry.run(name, args, ctx)` directly. Only ONE action
     (computer_settings' shutdown/restart) was ever routed through
     core/confirm.py. Everything else — deleting files, writing and running
-    generated code, sending emails, calling phone numbers, changing system
+    generated code, changing system
     settings — executed the instant the model decided to call it. A model
     that has been steered by injected text (a poisoned web page, a malicious
     email, a manipulated screenshot) has exactly the same power as the real
     user.
 
-    This module does not replace core/confirm.py — it decides, for every
-    call, *whether* confirm.py's human-in-the-loop gate is required, logs
-    the decision in a tamper-evident ledger, and rate-limits how often
-    risky things can happen in a short window (which is what an injected
-    instruction-loop looks like from the outside).
 
 THE LEDGER
     Audit records form a SHA-256 chain and each record is authenticated with
@@ -461,6 +456,11 @@ _DANGEROUS_ACTIONS: dict[str, set[str]] = {
 }
 
 
+_EMAIL_READ_ACTIONS = frozenset(
+    {"unread_count", "inbox", "list", "read", "search", "get_email"}
+)
+
+
 def tier_for(name: str, params: dict | None = None) -> str:
     """Return the effective risk tier, using the requested operation when known."""
     if (
@@ -484,6 +484,13 @@ def tier_for(name: str, params: dict | None = None) -> str:
             if target == "browser":
                 return TIER_DANGEROUS
             return TIER_DANGEROUS  # fail closed when the target cannot be verified
+    # Read-only Gmail operations (inbox / search / read) need neither the Master
+    # Passphrase nor a /confirm. Sending, deleting, trashing or archiving mail,
+    # and any unrecognised email action, keep the DANGEROUS tier below.
+    if name == "email_gmail":
+        email_action = str((params or {}).get("action", "")).strip().lower()
+        if email_action in _EMAIL_READ_ACTIONS:
+            return TIER_SAFE
     base = _TIERS.get(name, TIER_SENSITIVE)
     if base == TIER_DANGEROUS:
         return base

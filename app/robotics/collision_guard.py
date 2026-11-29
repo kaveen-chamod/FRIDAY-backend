@@ -178,3 +178,57 @@ class CollisionGuard:
             "dispatch_allowed": simulated.get("dispatch_allowed") is True,
             "collision_guard": local.as_dict(),
         }
+
+    def evaluate_proximity_safety(
+        self,
+        vehicle_id: str,
+        distance_cm: float,
+        current_a: float | None = None,
+    ) -> Any:
+        """Evaluate proximity and generate a structured ProactiveEvent if hazardous."""
+        from app.proactive_engine import (
+            EventType,
+            EvidenceItem,
+            EvidenceProvenance,
+            ProactiveEvent,
+            SafetyClassification,
+        )
+
+        dist = float(distance_cm)
+        if dist < EMERGENCY_DISTANCE_CM:
+            return ProactiveEvent(
+                event_type=EventType.COLLISION_HAZARD,
+                source="robotics_sensor",
+                severity=0.98,
+                confidence=1.0,
+                affected_component=f"Vehicle {vehicle_id}",
+                recommended_action="Halt vehicle immediately and clear obstacle trajectory.",
+                safety_classification=SafetyClassification.HAZARD_CRITICAL,
+                evidence=[
+                    EvidenceItem(
+                        label="Robotics Proximity Sensor",
+                        provenance=EvidenceProvenance.SENSOR_MEASURED,
+                        details=f"Obstacle distance {dist:.1f} cm is below {EMERGENCY_DISTANCE_CM} cm emergency brake threshold.",
+                        confidence=1.0,
+                    )
+                ],
+            )
+        elif dist <= 25.0:
+            return ProactiveEvent(
+                event_type=EventType.COLLISION_HAZARD,
+                source="robotics_sensor",
+                severity=0.75,
+                confidence=0.90,
+                affected_component=f"Vehicle {vehicle_id}",
+                recommended_action="Reduce vehicle speed and steer away to maintain 15 cm safety buffer.",
+                safety_classification=SafetyClassification.HAZARD_WARNING,
+                evidence=[
+                    EvidenceItem(
+                        label="Robotics Proximity Sensor",
+                        provenance=EvidenceProvenance.SENSOR_MEASURED,
+                        details=f"Obstacle distance {dist:.1f} cm is approaching emergency boundary.",
+                        confidence=0.90,
+                    )
+                ],
+            )
+        return None

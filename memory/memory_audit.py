@@ -116,14 +116,21 @@ def validate_anchor_update(events: list[dict]) -> None:
     if not head_exists:
         raise RuntimeError("Memory audit history no longer contains its anchored head; refusing to overwrite it.")
     old_count = int(anchor.get("count", 0) or 0)
-    if old_count < 5000 and rows:
-        if (str(rows[0].get("id", "")) != str(anchor.get("first_id", ""))
-                or str(rows[0].get("previous_hash", "")) != str(anchor.get("first_previous_hash", ""))):
-            raise RuntimeError("Memory audit history no longer contains its anchored beginning.")
-    elif old_count >= 5000 and rows:
-        old_first_still_present = any(str(row.get("id", "")) == str(anchor.get("first_id", "")) for row in rows)
-        if not old_first_still_present and str(rows[0].get("previous_hash", "")) != str(anchor.get("first_hmac", "")):
-            raise RuntimeError("Memory audit retention boundary differs from its anchor.")
+    anchor_first_id = str(anchor.get("first_id", ""))
+    anchor_first_prev_hash = str(anchor.get("first_previous_hash", ""))
+    anchor_first_hmac = str(anchor.get("first_hmac", ""))
+    if rows and anchor_first_id:
+        old_first_still_present = any(str(row.get("id", "")) == anchor_first_id for row in rows)
+        if old_first_still_present:
+            if (str(rows[0].get("id", "")) != anchor_first_id
+                    or str(rows[0].get("previous_hash", "")) != anchor_first_prev_hash):
+                raise RuntimeError("Memory audit history no longer contains its anchored beginning.")
+        else:
+            capacity_reached = (len(events) >= 5000 or old_count >= 5000)
+            if not capacity_reached:
+                raise RuntimeError("Memory audit history no longer contains its anchored beginning.")
+            if str(rows[0].get("previous_hash", "")) != anchor_first_hmac:
+                raise RuntimeError("Memory audit retention boundary differs from its anchor.")
 
 
 def write_anchor(events: list[dict]) -> None:

@@ -97,7 +97,13 @@ class WebPlayerBridge:
 
     def write_log(self, text: str) -> None:
         message = str(text)
-        print(message, flush=True)
+        try:
+            print(message, flush=True)
+        except Exception:
+            try:
+                print(message.encode("ascii", errors="backslashreplace").decode("ascii"), flush=True)
+            except Exception:
+                pass
         self._emit("log", {"text": message})
 
     def show_content(self, title: str, text: str) -> None:

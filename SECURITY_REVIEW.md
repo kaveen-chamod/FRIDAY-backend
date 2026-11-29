@@ -12,13 +12,7 @@
 - Confirmation is action-aware for browser, desktop, file, and computer
   controls: searches, reads, listings, and inspection do not require a click;
   writes, deletes, code execution, and input that can submit or change data do.
-  Email, messaging, Instagram, phone calls, generated-code execution, and
-  shutdown retain confirmation for every operation. Unknown actions inside
-  broad-control tools fail closed to confirmation; unknown plugins default to
-  the sensitive tier.
-- Sensitive and dangerous actions are blocked if they are triggered from
-  untrusted external content without a fresh user turn. Rate limits remain in
-  place.
+  
 - Pending or canceled confirmations no longer consume the dangerous-action
   rate limit. The limit is charged when an approved operation begins.
 - Audit records are hash-chained and HMAC-authenticated. The random HMAC key

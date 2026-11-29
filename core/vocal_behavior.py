@@ -58,6 +58,161 @@ def normalize_settings(value: dict | None) -> dict:
     return result
 
 
+import json
+import re
+from typing import Any
+
+_VISUAL_TAGS_PATTERN = re.compile(
+    r"\[(?:SHOW_VISUAL|TRANSFORM_VISUAL|SIMULATION_RESULT)(?::\s*[^\]]*)?\]",
+    re.IGNORECASE,
+)
+_SCREEN_PHRASES_PATTERN = re.compile(
+    r"\b(?:I have displayed (?:it|this|the visual|the model|the schematic)|"
+    r"displayed on (?:screen|your screen|the display|your display|your HUD)|"
+    r"shown on (?:screen|your screen|the display|your display|your HUD)|"
+    r"look at your (?:screen|display|HUD)|"
+    r"on your (?:screen|display|HUD)|"
+    r"on screen)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class VoiceOnlyDiagnosticPlan:
+    spoken_text: str
+    vocal_plan: VocalPlan = VocalPlan()
+    mode: str = "VOICE_ONLY"
+
+
+def strip_visual_tags(text: str) -> str:
+    """Filter out all visual HUD/transform tags and screen-specific phrases for headless clients."""
+    if not text or not isinstance(text, str):
+        return ""
+    cleaned = _VISUAL_TAGS_PATTERN.sub("", text)
+    cleaned = _SCREEN_PHRASES_PATTERN.sub("in the voice telemetry", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def synthesize_voice_only_diagnostic_report(
+    tool_name: str,
+    data: Any,
+    *,
+    user_name: str = "Sir",
+) -> str:
+    """Synthesize a natural, verbose, audible spoken diagnostic report for headless clients."""
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+            if isinstance(parsed, dict):
+                data = parsed
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    # 1. Circuit dynamics / Kirchhoff & thermal solver output
+    if tool_name in {"simulate_circuit_dynamics", "circuit_simulation"} or (
+        isinstance(data, dict) and ("thermal_map" in data or "voltage_map" in data or "failure_status" in data)
+    ):
+        vin = data.get("input_voltage_v") or data.get("input_voltage") or 7.4
+        power = data.get("total_power_draw_w") or data.get("total_power_draw") or 0.0
+        max_temp = data.get("max_temperature_c") or data.get("max_temperature") or 25.0
+        risk = data.get("system_risk_score") or 0.0
+        risk_pct = round(risk * 100) if isinstance(risk, (int, float)) else 0
+        failed = data.get("failed_components", [])
+        critical = data.get("critical_components", [])
+
+        if failed or critical:
+            items_desc = []
+            for item in failed:
+                name = item.get("name", "component")
+                temp = item.get("temp_c", "high")
+                items_desc.append(f"{name} has failed at {temp} degrees Celsius")
+            for item in critical:
+                name = item.get("name", "component")
+                temp = item.get("temp_c", "high")
+                items_desc.append(f"{name} is critical at {temp} degrees Celsius")
+
+            remediations = data.get("remediation_steps", [])
+            if remediations:
+                steps_desc = " Step-by-step diagnostic actions: " + " ".join(
+                    f"Step {i+1}: {step}" for i, step in enumerate(remediations[:3])
+                )
+            else:
+                steps_desc = " Step-by-step diagnostic actions: Step 1: Disconnect power immediately. Step 2: Check current-limiting resistors. Step 3: Inspect wiring for shorts before re-energizing."
+
+            return (
+                f"{user_name}, critical alert! The physical simulation detected dangerous operating thresholds. "
+                f"Supply voltage is {vin} Volts with a total power dissipation of {power} Watts. "
+                f"Overall system risk score is {risk_pct} percent. "
+                f"{'; '.join(items_desc)}.{steps_desc}"
+            )
+        else:
+            return (
+                f"{user_name}, simulation complete. Voltage is {vin} Volts, total power draw is {power} Watts, "
+                f"and all components are within safe thermal limits with a maximum temperature of {max_temp} degrees Celsius. "
+                f"Overall system risk score is {risk_pct} percent. All branch currents and component wiring are operating nominally. "
+                f"No failures detected."
+            )
+
+    # 2. Visual / 3D Reconstruction and Scanning
+    if tool_name in {"reconstruct_3d", "reconstruct_from_images"} or (
+        isinstance(data, dict) and ("workflow_path" in data or "object_identity" in data)
+    ):
+        is_circuit = data.get("is_circuit", True)
+        if not is_circuit or data.get("workflow_path") == "universal_object":
+            identity = data.get("object_identity") or {}
+            obj_name = identity.get("name") or data.get("object_description") or "target object"
+            obj_type = identity.get("type", "Standard Object")
+            mat_info = data.get("material_analysis") or {}
+            material = mat_info.get("predicted_material", "Composite")
+            conf = round(mat_info.get("confidence", 0.8) * 100)
+            dims = data.get("dimensions") or {}
+            dim_str = f"{dims.get('estimated_length_cm', 10)} by {dims.get('estimated_width_cm', 10)} by {dims.get('estimated_height_cm', 10)} centimeters"
+            cond = (data.get("condition") or {}).get("status", "Good")
+            usage = (data.get("function_and_usage") or {}).get("primary_use", "General purpose utility")
+            steps = (data.get("function_and_usage") or {}).get("step_by_step_guide", [])
+            steps_str = f" Step-by-step guidance: {' '.join(steps[:3])}" if steps else ""
+            safety = (data.get("safety_and_maintenance") or {}).get("hazards", [])
+            haz_str = f" Safety directive: {safety[0]}." if safety else ""
+
+            return (
+                f"{user_name}, universal object intelligence analysis complete. The object is a {obj_name}, classified under {obj_type}. "
+                f"Material composition is analyzed as {material} with {conf} percent confidence. "
+                f"Dimensions measure approximately {dim_str}, in {cond} condition. Primary function: {usage}.{steps_str}{haz_str}"
+            )
+        else:
+            components = data.get("detected_components", [])
+            count = len(components)
+            comp_names = [c.get("name", "component") for c in components[:4]]
+            comps_str = ", ".join(comp_names) if comp_names else "integrated microcontroller and power headers"
+            return (
+                f"{user_name}, circuit hardware analysis complete. I have identified {count} discrete components, "
+                f"including {comps_str}. "
+                f"The microcontroller is wired along the primary power and logic rails. "
+                f"Step-by-step guidance: First, inspect all solder traces. Second, verify 3.3 Volt power rail regulation. "
+                f"Third, connect ground and digital input pins in sequence."
+            )
+
+    # 3. Spatial Visual Transform
+    if tool_name in {"transform_visual"}:
+        return (
+            f"{user_name}, spatial orientation adjusted. The component traces and wiring layout have been repositioned "
+            f"for audible telemetry guidance."
+        )
+
+    # 4. Fallback for other tools returning strings or dicts
+    if isinstance(data, dict):
+        clean_parts = []
+        for k, v in data.items():
+            if k in {"status", "message", "error", "name", "role", "summary"}:
+                clean_parts.append(f"{k.replace('_', ' ').capitalize()}: {v}")
+        if clean_parts:
+            return f"{user_name}, diagnostic report: {'; '.join(clean_parts)}."
+        return strip_visual_tags(json.dumps(data, ensure_ascii=False))
+
+    return strip_visual_tags(str(data))
+
+
 class VocalBehaviorEngine:
     """Plan sparse, context-aware vocal events without disturbing speech PCM."""
 
@@ -94,6 +249,23 @@ class VocalBehaviorEngine:
             after = (VocalEvent("BREATH_OUT", self._rng.randint(180, 320),
                                 cfg["breath_volume"] / 100.0, "after_speech"),)
         return VocalPlan(before=(inhale,), after=after)
+
+    def plan_voice_only_diagnostic(
+        self,
+        tool_name: str,
+        data: Any,
+        settings: dict | None = None,
+        *,
+        user_name: str = "Sir",
+    ) -> VoiceOnlyDiagnosticPlan:
+        """Synthesize verbose spoken diagnostic report and plan subtle breathing cadence."""
+        spoken_text = synthesize_voice_only_diagnostic_report(
+            tool_name=tool_name,
+            data=data,
+            user_name=user_name,
+        )
+        plan = self.plan_response(spoken_text, settings=settings)
+        return VoiceOnlyDiagnosticPlan(spoken_text=spoken_text, vocal_plan=plan)
 
     @staticmethod
     def render_event(event: VocalEvent, sample_rate: int = 24_000) -> bytes:

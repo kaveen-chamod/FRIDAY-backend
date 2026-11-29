@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -115,7 +116,8 @@ class TelegramVoiceFallbackTests(unittest.IsolatedAsyncioTestCase):
         service = TelegramBotService(agent)
         service._allowed_user_ids = frozenset({7})
 
-        await service._handle_voice_update(update)
+        with patch.dict(os.environ, {'FRIDAY_TELEGRAM_OWNER_ID': '7'}):
+            await service._handle_voice_update(update)
 
         message.reply_text.assert_awaited_once_with(
             "Sir, here is the response:\n\nThe requested result is ready."
@@ -141,7 +143,8 @@ class TelegramVoiceFallbackTests(unittest.IsolatedAsyncioTestCase):
         service = TelegramBotService(agent)
         service._allowed_user_ids = frozenset({7})
 
-        await service._handle_voice_update(update)
+        with patch.dict(os.environ, {'FRIDAY_TELEGRAM_OWNER_ID': '7'}):
+            await service._handle_voice_update(update)
 
         message.reply_text.assert_awaited_once()
         self.assertIn("could not process", message.reply_text.await_args.args[0])

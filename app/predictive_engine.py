@@ -1079,3 +1079,291 @@ def manager_from_environment() -> SimulationJobManager:
         max_iterations=max_iterations,
         max_memory_bytes=memory_limit_mb * 1024 * 1024,
     )
+
+
+
+# ── PHYSICAL SIMULATION, THERMAL HEAT-MAP & FAILURE ANALYSIS ──────────────
+
+DEFAULT_CIRCUIT_COMPONENTS = [
+    {
+        "id": "mcu_esp32",
+        "name": "ESP32 SoC",
+        "type": "microcontroller",
+        "resistance_ohms": 45.0,
+        "max_voltage_v": 3.6,
+        "max_temp_c": 85.0,
+        "thermal_resistance_c_per_w": 40.0,
+        "branch": "branch_main",
+    },
+    {
+        "id": "resistor_220",
+        "name": "220Ω Limiter",
+        "type": "resistor",
+        "resistance_ohms": 220.0,
+        "max_voltage_v": 12.0,
+        "max_temp_c": 125.0,
+        "thermal_resistance_c_per_w": 50.0,
+        "branch": "branch_led",
+    },
+    {
+        "id": "led_status",
+        "name": "Status LED",
+        "type": "led",
+        "resistance_ohms": 30.0,
+        "max_voltage_v": 2.6,
+        "max_temp_c": 75.0,
+        "thermal_resistance_c_per_w": 65.0,
+        "branch": "branch_led",
+    },
+    {
+        "id": "sensor_i2c",
+        "name": "I2C Sensor Array",
+        "type": "sensor",
+        "resistance_ohms": 90.0,
+        "max_voltage_v": 3.6,
+        "max_temp_c": 80.0,
+        "thermal_resistance_c_per_w": 45.0,
+        "branch": "branch_sensor",
+    },
+]
+
+
+def simulate_circuit_physics(
+    input_voltage_v: float = 7.4,
+    components: list[dict[str, Any]] | None = None,
+    ambient_temp_c: float = 25.0,
+) -> dict[str, Any]:
+    """Calculate circuit voltages, currents, thermal dissipation and component failure states.
+
+    Uses Kirchhoff's Current & Voltage Laws (KCL/KVL) across parallel branches with series components.
+    Calculates Joule heating P = I^2 * R, surface temperature rise Delta T = P * Theta_ja,
+    and flags components as NORMAL, WARNING (>50C), CRITICAL (>70C), or FAILED (>max_temp or >max_voltage).
+    """
+    input_v = float(input_voltage_v) if input_voltage_v is not None else 7.4
+    if input_v < 0 or input_v > 1000.0:
+        raise ValueError("input_voltage_v must be between 0.0V and 1000.0V.")
+
+    raw_comps = components if components and isinstance(components, list) else DEFAULT_CIRCUIT_COMPONENTS
+    
+    # Group components by branch
+    branches: dict[str, list[dict[str, Any]]] = {}
+    for comp in raw_comps:
+        b_name = str(comp.get("branch") or "branch_main").strip()
+        branches.setdefault(b_name, []).append(comp)
+
+    voltage_map: dict[str, float] = {}
+    current_map: dict[str, float] = {}
+    power_map: dict[str, float] = {}
+    thermal_map: dict[str, float] = {}
+    failure_status: dict[str, str] = {}
+    failure_reasons: dict[str, str] = {}
+
+    total_power_w = 0.0
+    max_temperature_c = ambient_temp_c
+    failed_components: list[dict[str, Any]] = []
+    critical_components: list[dict[str, Any]] = []
+
+    for b_name, b_comps in branches.items():
+        total_branch_r = sum(max(0.1, float(c.get("resistance_ohms", 50.0))) for c in b_comps)
+        # Branch current I = V / R_total
+        branch_i = input_v / total_branch_r if total_branch_r > 0 else 0.0
+
+        # Check for unresisted bare LED in this branch
+        has_led = any(
+            c.get("type", "").lower() == "led"
+            or "led" in str(c.get("name", "")).lower()
+            or "led" in str(c.get("id", "")).lower()
+            for c in b_comps
+        )
+        resistor_r = sum(
+            float(c.get("resistance_ohms", 0.0))
+            for c in b_comps
+            if c.get("type", "").lower() == "resistor"
+            or "resistor" in str(c.get("name", "")).lower()
+            or "limiter" in str(c.get("name", "")).lower()
+        )
+        bare_led_in_branch = has_led and (resistor_r < 100.0) and (input_v >= 3.5)
+
+        for c in b_comps:
+            c_id = str(c.get("id") or c.get("name") or "comp").strip()
+            r_val = max(0.1, float(c.get("resistance_ohms", 50.0)))
+            max_v = float(c.get("max_voltage_v", 5.0))
+            max_t = float(c.get("max_temp_c", 80.0))
+            theta_ja = float(c.get("thermal_resistance_c_per_w", 45.0))
+
+            # Component voltage drop V_i = I * R_i
+            v_drop = branch_i * r_val
+            # Component power dissipation P = I^2 * R
+            p_diss = (branch_i ** 2) * r_val
+            # Thermal increase
+            delta_t = p_diss * theta_ja
+            t_surface = ambient_temp_c + delta_t
+
+            total_power_w += p_diss
+            if t_surface > max_temperature_c:
+                max_temperature_c = t_surface
+
+            voltage_map[c_id] = round(v_drop, 2)
+            current_map[c_id] = round(branch_i, 4)
+            power_map[c_id] = round(p_diss, 3)
+            thermal_map[c_id] = round(t_surface, 1)
+
+            is_this_led = (
+                c.get("type", "").lower() == "led"
+                or "led" in str(c.get("name", "")).lower()
+                or "led" in str(c.get("id", "")).lower()
+            )
+            # Failure assessment
+            if bare_led_in_branch and is_this_led:
+                status = "FAILED"
+                reason = f"Severe overcurrent hazard: LED connected to {input_v}V supply without current-limiting series resistor. Current exceeds safe diode ratings."
+            elif v_drop > max_v:
+                status = "FAILED"
+                reason = f"Voltage {round(v_drop, 2)}V exceeds safe threshold of {max_v}V"
+            elif t_surface > max_t:
+                status = "FAILED"
+                reason = f"Surface temperature {round(t_surface, 1)}°C exceeds thermal rating of {max_t}°C"
+            elif t_surface >= 70.0:
+                status = "CRITICAL"
+                reason = f"Approaching thermal junction limit at {round(t_surface, 1)}°C"
+            elif t_surface >= 50.0:
+                status = "WARNING"
+                reason = f"Elevated thermal dissipation at {round(t_surface, 1)}°C"
+            else:
+                status = "NORMAL"
+                reason = "Operating within nominal physical ratings"
+
+            failure_status[c_id] = status
+            failure_reasons[c_id] = reason
+
+            item_info = {
+                "id": c_id,
+                "name": c.get("name", c_id),
+                "status": status,
+                "reason": reason,
+                "voltage_v": round(v_drop, 2),
+                "current_a": round(branch_i, 4),
+                "power_w": round(p_diss, 3),
+                "temp_c": round(t_surface, 1),
+            }
+            if status == "FAILED":
+                failed_components.append(item_info)
+            elif status == "CRITICAL":
+                critical_components.append(item_info)
+
+    # Compute aggregate risk score (0.0 to 1.0)
+    if failed_components:
+        risk_score = min(1.0, 0.85 + 0.05 * len(failed_components))
+        overall_status = "critical_failure"
+    elif critical_components:
+        risk_score = min(0.85, 0.65 + 0.05 * len(critical_components))
+        overall_status = "critical"
+    elif any(s == "WARNING" for s in failure_status.values()):
+        risk_score = 0.45
+        overall_status = "warning"
+    else:
+        risk_score = round(max(0.05, min(0.3, (max_temperature_c - 25.0) / 100.0)), 2)
+        overall_status = "ok"
+
+    remediation_steps: list[str] = []
+    has_bare_led = any("without current-limiting series resistor" in r for r in failure_reasons.values())
+    if has_bare_led:
+        remediation_steps.append("Insert a current-limiting resistor (e.g., 220Ω - 330Ω) in series with the LED before applying power.")
+    for fc in failed_components:
+        if "exceeds safe threshold" in fc["reason"]:
+            remediation_steps.append(f"Reduce input voltage or add step-down regulation for {fc['name']}.")
+        elif "exceeds thermal rating" in fc["reason"]:
+            remediation_steps.append(f"Add heatsink or reduce current draw to protect {fc['name']} from thermal breakdown.")
+    if not remediation_steps:
+        if critical_components:
+            remediation_steps.append("Monitor high-temperature components and ensure sufficient ambient ventilation.")
+        else:
+            remediation_steps.append("Circuit operating parameters nominal; safe to energize.")
+
+    return {
+        "status": overall_status,
+        "input_voltage_v": round(input_v, 2),
+        "total_power_draw_w": round(total_power_w, 3),
+        "max_temperature_c": round(max_temperature_c, 1),
+        "system_risk_score": round(risk_score, 2),
+        "voltage_map": voltage_map,
+        "current_map": current_map,
+        "power_map": power_map,
+        "thermal_map": thermal_map,
+        "failure_status": failure_status,
+        "failure_reasons": failure_reasons,
+        "failed_components": failed_components,
+        "critical_components": critical_components,
+        "remediation_steps": remediation_steps,
+        "bare_led_hazard": has_bare_led,
+    }
+
+
+def evaluate_circuit_safety(
+    input_voltage_v: float = 7.4,
+    components: list[dict[str, Any]] | None = None,
+    ambient_temp_c: float = 25.0,
+) -> Any:
+    """Evaluate circuit safety and return a ProactiveEvent if hazardous."""
+    from app.proactive_engine import (
+        EventType,
+        EvidenceItem,
+        EvidenceProvenance,
+        ProactiveEvent,
+        SafetyClassification,
+    )
+
+    sim = simulate_circuit_physics(
+        input_voltage_v=input_voltage_v,
+        components=components,
+        ambient_temp_c=ambient_temp_c,
+    )
+
+    if sim["status"] == "critical_failure" or sim["failed_components"]:
+        failed = sim["failed_components"][0]
+        is_led_hazard = sim.get("bare_led_hazard", False)
+        event_type = EventType.CIRCUIT_DAMAGE_RISK if is_led_hazard else (
+            EventType.THERMAL_HAZARD if "thermal" in failed["reason"].lower() else EventType.CIRCUIT_DAMAGE_RISK
+        )
+        return ProactiveEvent(
+            event_type=event_type,
+            source="circuit_simulation",
+            severity=0.98 if is_led_hazard else 0.92,
+            confidence=0.98,
+            affected_component=failed["name"],
+            recommended_action=sim["remediation_steps"][0],
+            safety_classification=SafetyClassification.HAZARD_CRITICAL,
+            evidence=[
+                EvidenceItem(
+                    label="Kirchhoff Physics Solver",
+                    provenance=EvidenceProvenance.DATASHEET_VERIFIED,
+                    details=failed["reason"],
+                    confidence=0.98,
+                )
+            ],
+            metadata={"simulation_result": sim},
+        )
+
+    if sim["status"] == "critical" or sim["critical_components"]:
+        crit = sim["critical_components"][0]
+        return ProactiveEvent(
+            event_type=EventType.THERMAL_HAZARD,
+            source="circuit_simulation",
+            severity=0.80,
+            confidence=0.90,
+            affected_component=crit["name"],
+            recommended_action=sim["remediation_steps"][0],
+            safety_classification=SafetyClassification.HAZARD_WARNING,
+            evidence=[
+                EvidenceItem(
+                    label="Thermal Junction Model",
+                    provenance=EvidenceProvenance.AI_ESTIMATED,
+                    details=crit["reason"],
+                    confidence=0.90,
+                )
+            ],
+            metadata={"simulation_result": sim},
+        )
+
+    return None
+

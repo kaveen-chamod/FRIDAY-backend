@@ -225,6 +225,49 @@ class StartupRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run_server.call_args.kwargs["host"], "0.0.0.0")
         self.assertEqual(run_server.call_args.kwargs["port"], 8123)
 
+    async def test_startup_sends_telegram_application_started_notice(self) -> None:
+        from app import main
+        from fastapi import FastAPI
+
+        sent_alerts: list[str] = []
+
+        class FakeTelegram:
+            is_running = True
+            _alert_chat_ids = ("6347385692",)
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+            async def send_alert(self, msg: str) -> None:
+                sent_alerts.append(msg)
+
+        fake_agent = SimpleNamespace(succession=None)
+        application = FastAPI()
+        with (
+            patch.object(main, "_API_TOKEN", "test-token-that-is-at-least-32-chars"),
+            patch.object(main, "SelfReflectionLedger", return_value=SimpleNamespace(record_simulation_prediction=lambda *_a: None)),
+            patch.object(main, "SimulationJobManager", lambda **_kw: SimpleNamespace(start=AsyncMock(), shutdown=AsyncMock())),
+            patch.object(main, "DigitalTwinEngine", lambda **_kw: SimpleNamespace(register_adapter=lambda *_a: None, bind_loop=lambda *_a: None, status=lambda: {"devices": []})),
+            patch.object(main, "RoboticsTwinAdapter", lambda: SimpleNamespace(domain="robotics")),
+            patch.object(main, "bind_default_engine"),
+            patch.object(main, "FridayAgent", return_value=fake_agent),
+            patch.object(main, "AuthorizedAssetRegistry"),
+            patch.object(main, "IncidentLedger"),
+            patch.object(main, "ThreatMatrix"),
+            patch.object(main, "DefenseOrchestrator", lambda *_a, **_kw: SimpleNamespace(start=AsyncMock(), stop=AsyncMock())),
+            patch.object(main, "bind_default_orchestrator"),
+            patch.object(main.security, "bind"),
+            patch.object(main.confirm_gate, "bind"),
+            patch("app.telegram_bot.TelegramBotService", return_value=FakeTelegram()),
+        ):
+            async with main.lifespan(application):
+                await asyncio.sleep(0.05)
+
+        self.assertEqual(sent_alerts, ["Application started successfully."])
+
 
 if __name__ == "__main__":
     unittest.main()
