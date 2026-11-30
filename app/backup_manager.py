@@ -58,8 +58,6 @@ _EXCLUDED_EXACT_NAMES = frozenset({
     ".env",
     ".agent_vault.key",
     "speaker_token.key",
-    "audit_hmac.key",
-    "audit_checkpoint.json",
     "tool_manifest.json",
     "jarvis.key",
     "jarvis.crt",
@@ -104,6 +102,13 @@ _EXCLUDED_DIR_PARTS = frozenset({
 })
 
 _ARCHIVE_SECURITY_AUDIT_REL = "security_audit/audit_log.jsonl"
+_ARCHIVE_AUDIT_KEY_REL = "security_audit/audit_hmac.key"
+_ARCHIVE_AUDIT_CHECKPOINT_REL = "security_audit/audit_checkpoint.json"
+_ALLOWED_AUDIT_ARCHIVE_RELS = frozenset({
+    _ARCHIVE_SECURITY_AUDIT_REL,
+    _ARCHIVE_AUDIT_KEY_REL,
+    _ARCHIVE_AUDIT_CHECKPOINT_REL,
+})
 
 
 class BackupError(RuntimeError):
@@ -234,11 +239,13 @@ def _is_forbidden_relpath(rel_path: str) -> bool:
     if any(p.lower() in _EXCLUDED_DIR_PARTS for p in parts[:-1]):
         return True
     fname = parts[-1].lower()
+    if any(tok in fname for tok in ("master_vault_key", "service_role")):
+        return True
+    if norm in _ALLOWED_AUDIT_ARCHIVE_RELS:
+        return False
     if fname in _EXCLUDED_EXACT_NAMES or fname.startswith(".env"):
         return True
     if any(fname.endswith(suf) for suf in _EXCLUDED_SUFFIXES):
-        return True
-    if any(tok in fname for tok in ("master_vault_key", "service_role")):
         return True
     return False
 
@@ -410,6 +417,22 @@ class BackupManager:
         except Exception:
             return None
 
+    def _resolve_audit_companion_paths(self, audit_file: Path) -> tuple[Path, Path]:
+        """Return (audit_hmac.key, audit_checkpoint.json) matching the audit log directory."""
+        if self.audit_log_override is None:
+            try:
+                from core import security
+                return (
+                    Path(security._AUDIT_KEY_FILE).resolve(),
+                    Path(security._AUDIT_CHECKPOINT_FILE).resolve(),
+                )
+            except Exception:
+                pass
+        return (
+            (audit_file.parent / "audit_hmac.key").resolve(),
+            (audit_file.parent / "audit_checkpoint.json").resolve(),
+        )
+
     def _collect_backup_sources(self) -> list[tuple[Path, str, str]]:
         """Return deduplicated list of (source_path, archive_relpath, category)."""
         items: dict[str, tuple[Path, str, str]] = {}
@@ -463,10 +486,17 @@ class BackupManager:
                 rel = "memory/succession_state.json"
             _add(succ, rel, "state_json")
 
-        # 5. Append-only Security Audit Ledger
+        # 5. Append-only Security Audit Ledger, HMAC Key, and Checkpoint
         audit_file = self._resolve_audit_log_path()
-        if audit_file is not None and audit_file.is_file():
-            items[_ARCHIVE_SECURITY_AUDIT_REL] = (audit_file, _ARCHIVE_SECURITY_AUDIT_REL, "security_audit")
+        if audit_file is not None:
+            key_file, checkpoint_file = self._resolve_audit_companion_paths(audit_file)
+            for src, rel in (
+                (audit_file, _ARCHIVE_SECURITY_AUDIT_REL),
+                (key_file, _ARCHIVE_AUDIT_KEY_REL),
+                (checkpoint_file, _ARCHIVE_AUDIT_CHECKPOINT_REL),
+            ):
+                if src.is_file():
+                    items[rel] = (src.resolve(), rel, "security_audit")
 
         return sorted(items.values(), key=lambda x: x[1])
 
@@ -475,11 +505,16 @@ class BackupManager:
         if _is_forbidden_relpath(norm):
             raise BackupIntegrityError(f"Refusing unsafe or forbidden archive path: '{rel_path}'")
 
-        if norm == _ARCHIVE_SECURITY_AUDIT_REL:
+        if norm in _ALLOWED_AUDIT_ARCHIVE_RELS:
             audit_target = self._resolve_audit_log_path()
             if audit_target is None:
                 raise BackupIntegrityError("Security audit log destination unavailable.")
-            return audit_target
+            if norm == _ARCHIVE_SECURITY_AUDIT_REL:
+                return audit_target
+            key_target, checkpoint_target = self._resolve_audit_companion_paths(audit_target)
+            if norm == _ARCHIVE_AUDIT_KEY_REL:
+                return key_target
+            return checkpoint_target
 
         if norm.startswith("runtime_config/"):
             sub = norm[len("runtime_config/"):]
@@ -645,6 +680,7 @@ class BackupManager:
                         conn.close()
                 prepared.append((staged, dest, cat))
 
+            restored_audit = False
             for staged, dest, cat in prepared:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 # Remove stale WAL/SHM sidecars if replacing a SQLite database
@@ -655,14 +691,30 @@ class BackupManager:
                         except OSError:
                             pass
                 tmp_dest = dest.with_name(f".{dest.name}.restore.tmp")
-                shutil.copyfile(staged, tmp_dest)
-                os.replace(tmp_dest, dest)
                 try:
-                    if cat in ("vault", "config_json", "telethon_session"):
+                    shutil.copyfile(staged, tmp_dest)
+                    os.replace(tmp_dest, dest)
+                except Exception:
+                    try:
+                        tmp_dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    if cat in ("vault", "config_json", "telethon_session", "security_audit"):
                         os.chmod(dest, 0o600)
                 except OSError:
                     pass
+                if cat == "security_audit":
+                    restored_audit = True
                 restored_count += 1
+
+            if restored_audit and self.audit_log_override is None:
+                try:
+                    from core import security
+                    security.reset_audit_cache()
+                except Exception:
+                    pass
 
         return restored_count
 

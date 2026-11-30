@@ -472,3 +472,104 @@ def test_local_newer_storage_preserved_and_corrupt_local_restored(tmp_path: Path
         assert any(r["rule_text"] == "Always greet respectfully" for r in healed_store.list_master_rules())
     finally:
         healed_store.close()
+
+
+def test_audit_key_derivation_and_corrupt_ledger_auto_recovery(tmp_path: Path, monkeypatch):
+    """
+    Verify deterministic audit HMAC key derivation from MASTER_VAULT_KEY, fallback when unset,
+    and automatic archival/reset instead of RuntimeError/503 when an old ledger mismatches.
+    """
+    from core import security
+
+    audit_dir = tmp_path / "sec_state"
+    monkeypatch.setattr(security, "_AUDIT_STATE_DIR", audit_dir)
+    monkeypatch.setattr(security, "LOG_DIR", audit_dir)
+    monkeypatch.setattr(security, "LOG_FILE", audit_dir / "audit_log.jsonl")
+    monkeypatch.setattr(security, "_AUDIT_KEY_FILE", audit_dir / "audit_hmac.key")
+    monkeypatch.setattr(security, "_AUDIT_CHECKPOINT_FILE", audit_dir / "audit_checkpoint.json")
+    monkeypatch.setattr(security, "_storage_migration_done", True)
+    security.reset_audit_cache()
+
+    try:
+        # 1. With MASTER_VAULT_KEY set, key is deterministic and independent of disk key file
+        monkeypatch.setenv("MASTER_VAULT_KEY", "RenderPersistentMasterKey!")
+        k1 = security._audit_key()
+        security.reset_audit_cache()
+        k2 = security._audit_key()
+        assert k1 == k2
+        assert len(k1) == 32
+        assert not (audit_dir / "audit_hmac.key").exists()
+
+        # 2. Seed an old audit log + checkpoint signed with a DIFFERENT random container key
+        monkeypatch.delenv("MASTER_VAULT_KEY", raising=False)
+        security.reset_audit_cache()
+        old_key = security._audit_key()
+        assert old_key != k1
+        assert (audit_dir / "audit_hmac.key").is_file()
+        security.audit("master_auth", "master_verify", "SAFE", "ran", "legacy entry")
+        assert (audit_dir / "audit_log.jsonl").is_file()
+
+        # Simulate container restart with MASTER_VAULT_KEY now active
+        monkeypatch.setenv("MASTER_VAULT_KEY", "RenderPersistentMasterKey!")
+        security.reset_audit_cache()
+        intact_before, _ = security.verify_log()
+        assert intact_before is False
+
+        # Appending a new audit event must recover cleanly instead of raising RuntimeError
+        security.audit("master_auth", "master_verify", "SAFE", "ran", "post-restart verify")
+        corrupt_archives = list(audit_dir.glob("audit_log.corrupt.*.jsonl"))
+        assert len(corrupt_archives) == 1
+        assert "legacy entry" in corrupt_archives[0].read_text(encoding="utf-8")
+
+        intact_after, _ = security.verify_log()
+        assert intact_after is True
+        fresh_lines = (audit_dir / "audit_log.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        assert len(fresh_lines) == 1
+        assert "post-restart verify" in fresh_lines[0]
+    finally:
+        security.reset_audit_cache()
+
+
+def test_backup_and_restore_includes_audit_key_and_checkpoint_safely(tmp_path: Path):
+    """
+    Verify audit_hmac.key and audit_checkpoint.json travel safely with audit_log.jsonl
+    while other .key secrets remain strictly excluded.
+    """
+    from app.backup_manager import _is_forbidden_relpath
+
+    ws = tmp_path / "ws_audit"
+    audit_dir = tmp_path / "ext_audit_bundle"
+    audit_file = audit_dir / "audit_log.jsonl"
+    _seed_workspace(ws, audit_file)
+    (audit_dir / "audit_hmac.key").write_text("00" * 32, encoding="ascii")
+    (audit_dir / "audit_checkpoint.json").write_text('{"version":1}', encoding="utf-8")
+
+    # Forbidden check blocks arbitrary .key files while permitting only the exact audit key/checkpoint
+    assert _is_forbidden_relpath("security_audit/audit_hmac.key") is False
+    assert _is_forbidden_relpath("security_audit/audit_checkpoint.json") is False
+    assert _is_forbidden_relpath("config/.agent_vault.key") is True
+    assert _is_forbidden_relpath("config/speaker_token.key") is True
+    assert _is_forbidden_relpath("security_audit/other.key") is True
+
+    bucket = InMemoryPrivateBucket()
+    mgr = _make_mgr(ws, audit_file, bucket)
+    enc_bytes, manifest = mgr.build_encrypted_archive()
+    archived_paths = {f["path"] for f in manifest["files"]}
+    assert {
+        "security_audit/audit_log.jsonl",
+        "security_audit/audit_hmac.key",
+        "security_audit/audit_checkpoint.json",
+    }.issubset(archived_paths)
+
+    assert mgr.run_backup_now(reason="audit_bundle") is True
+
+    # Restore into fresh directories
+    ws_clean = tmp_path / "ws_clean"
+    audit_clean_dir = tmp_path / "ext_clean_audit"
+    audit_clean = audit_clean_dir / "audit_log.jsonl"
+    mgr_clean = _make_mgr(ws_clean, audit_clean, bucket)
+    st = mgr_clean.restore_from_supabase()
+    assert st.restore_status == "RESTORED_LATEST"
+    assert audit_clean.is_file()
+    assert (audit_clean_dir / "audit_hmac.key").read_text(encoding="ascii") == "00" * 32
+    assert (audit_clean_dir / "audit_checkpoint.json").read_text(encoding="utf-8") == '{"version":1}'

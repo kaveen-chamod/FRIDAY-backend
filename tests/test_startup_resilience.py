@@ -13,6 +13,29 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 
+class _FakeBackupManager:
+    def bind_loop(self, _loop) -> None:
+        return None
+
+    def is_configured(self) -> bool:
+        return False
+
+    def restore_from_supabase(self) -> SimpleNamespace:
+        return SimpleNamespace(restore_status="DISABLED", restore_failed=False)
+
+    def get_diagnostics(self) -> dict:
+        return {"enabled": False, "restore_status": "DISABLED"}
+
+    def trigger_backup(self, **_kw) -> None:
+        return None
+
+    async def periodic_loop(self) -> None:
+        await asyncio.sleep(3600)
+
+    async def shutdown(self, **_kw) -> bool:
+        return True
+
+
 class AudioStartupResilienceTests(unittest.IsolatedAsyncioTestCase):
     async def test_lifespan_and_health_start_with_ffmpeg_provisioning_broken(
         self,
@@ -72,6 +95,7 @@ class AudioStartupResilienceTests(unittest.IsolatedAsyncioTestCase):
         application = FastAPI()
         with (
             patch.object(main, "_API_TOKEN", "test-token-that-is-at-least-32-chars"),
+            patch("app.backup_manager.BackupManager", _FakeBackupManager),
             patch.object(main, "SelfReflectionLedger", return_value=FakeReflection()),
             patch.object(main, "SimulationJobManager", FakeSimulation),
             patch.object(main, "DigitalTwinEngine", FakeTwin),
@@ -248,6 +272,7 @@ class StartupRetryTests(unittest.IsolatedAsyncioTestCase):
         application = FastAPI()
         with (
             patch.object(main, "_API_TOKEN", "test-token-that-is-at-least-32-chars"),
+            patch("app.backup_manager.BackupManager", _FakeBackupManager),
             patch.object(main, "SelfReflectionLedger", return_value=SimpleNamespace(record_simulation_prediction=lambda *_a: None)),
             patch.object(main, "SimulationJobManager", lambda **_kw: SimpleNamespace(start=AsyncMock(), shutdown=AsyncMock())),
             patch.object(main, "DigitalTwinEngine", lambda **_kw: SimpleNamespace(register_adapter=lambda *_a: None, bind_loop=lambda *_a: None, status=lambda: {"devices": []})),
