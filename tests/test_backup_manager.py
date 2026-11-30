@@ -573,3 +573,66 @@ def test_backup_and_restore_includes_audit_key_and_checkpoint_safely(tmp_path: P
     assert audit_clean.is_file()
     assert (audit_clean_dir / "audit_hmac.key").read_text(encoding="ascii") == "00" * 32
     assert (audit_clean_dir / "audit_checkpoint.json").read_text(encoding="utf-8") == '{"version":1}'
+
+
+def test_periodic_backup_interval_default_env_override_and_startup_log(
+    tmp_path: Path, monkeypatch, caplog
+):
+    """
+    Verify periodic backup interval defaults to 14400s (4h), supports SUPABASE_BACKUP_INTERVAL_SECONDS
+    override, falls back on invalid values, and logs the configured interval on startup.
+    """
+    import logging
+    from app.backup_manager import (
+        BACKUP_INTERVAL_SECONDS,
+        format_interval_label,
+        resolve_backup_interval_seconds,
+    )
+
+    assert BACKUP_INTERVAL_SECONDS == 14400
+    monkeypatch.delenv("SUPABASE_BACKUP_INTERVAL_SECONDS", raising=False)
+    assert resolve_backup_interval_seconds() == 14400.0
+    assert format_interval_label(14400.0) == "4h / 14400s"
+
+    monkeypatch.setenv("SUPABASE_BACKUP_INTERVAL_SECONDS", "3600")
+    assert resolve_backup_interval_seconds() == 3600.0
+    assert format_interval_label(3600.0) == "1h / 3600s"
+
+    monkeypatch.setenv("SUPABASE_BACKUP_INTERVAL_SECONDS", "-5")
+    assert resolve_backup_interval_seconds() == 14400.0
+
+    monkeypatch.setenv("SUPABASE_BACKUP_INTERVAL_SECONDS", "not-a-number")
+    assert resolve_backup_interval_seconds() == 14400.0
+
+    monkeypatch.delenv("SUPABASE_BACKUP_INTERVAL_SECONDS", raising=False)
+    ws = tmp_path / "ws_periodic"
+    audit = tmp_path / "ext_periodic" / "audit_log.jsonl"
+    _seed_workspace(ws, audit)
+    bucket = InMemoryPrivateBucket()
+    mgr = _make_mgr(ws, audit, bucket)
+    assert mgr.periodic_interval_seconds == 14400.0
+    assert mgr.get_diagnostics()["periodic_interval_seconds"] == 14400.0
+
+    async def _check_loop_startup_log():
+        with caplog.at_level(logging.INFO, logger="friday.backup"):
+            task = asyncio.create_task(mgr.periodic_loop())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(_check_loop_startup_log())
+    assert any("every 4h / 14400s" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setenv("SUPABASE_BACKUP_INTERVAL_SECONDS", "1800")
+
+    async def _check_env_override_log():
+        with caplog.at_level(logging.INFO, logger="friday.backup"):
+            task = asyncio.create_task(mgr.periodic_loop())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(_check_env_override_log())
+    assert mgr.periodic_interval_seconds == 1800.0
+    assert any("every 30m / 1800s" in rec.message for rec in caplog.records)

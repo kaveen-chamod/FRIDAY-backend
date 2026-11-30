@@ -12,7 +12,7 @@ Features:
   inside a Private Supabase Storage bucket (`SUPABASE_BACKUP_BUCKET`, default `jarvis-backups`).
 - Runs fail-closed startup auto-restore before any DB/scheduler/bot initialization, blocking all
   future uploads (`restore_failed=True`) if a cloud restore fails due to network/auth/corruption.
-- Supports 900s periodic backups, debounced async write triggers, and bounded SIGTERM shutdown backups.
+- Supports configurable periodic backups (default 14400s / 4h via `SUPABASE_BACKUP_INTERVAL_SECONDS`), debounced async write triggers, and bounded SIGTERM shutdown backups.
 """
 
 from __future__ import annotations
@@ -48,8 +48,46 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BACKUP_BUCKET = "jarvis-backups"
 BACKUP_LATEST_OBJECT = "backup_latest.zip"
 BACKUP_PREVIOUS_OBJECT = "backup_previous.zip"
-BACKUP_INTERVAL_SECONDS = 900
+BACKUP_INTERVAL_SECONDS = 14400
 BACKUP_FORMAT_VERSION = 1
+
+
+def resolve_backup_interval_seconds(override: float | None = None) -> float:
+    """Resolve periodic backup interval from explicit override, env var, or 4h (14400s) default."""
+    if override is not None:
+        val = float(override)
+        if val > 0:
+            return val
+    raw = os.environ.get("SUPABASE_BACKUP_INTERVAL_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+            _LOG.warning(
+                "[backup] Ignoring non-positive SUPABASE_BACKUP_INTERVAL_SECONDS=%r; using default %ds.",
+                raw,
+                BACKUP_INTERVAL_SECONDS,
+            )
+        except ValueError:
+            _LOG.warning(
+                "[backup] Invalid SUPABASE_BACKUP_INTERVAL_SECONDS=%r; using default %ds.",
+                raw,
+                BACKUP_INTERVAL_SECONDS,
+            )
+    return float(BACKUP_INTERVAL_SECONDS)
+
+
+def format_interval_label(seconds: float) -> str:
+    """Format an interval in seconds cleanly (e.g. '4h / 14400s')."""
+    if abs(seconds - round(seconds)) < 1e-6:
+        secs = int(round(seconds))
+        if secs >= 3600 and secs % 3600 == 0:
+            return f"{secs // 3600}h / {secs}s"
+        if secs >= 60 and secs % 60 == 0:
+            return f"{secs // 60}m / {secs}s"
+        return f"{secs}s"
+    return f"{seconds:.2f}s"
 ENCRYPTION_VERSION = "fernet-pbkdf2-sha256-v1"
 _KDF_SALT = b"friday-supabase-backup-archive-v1"
 _KDF_ITERATIONS = 390_000
@@ -323,6 +361,7 @@ class BackupManager:
         master_vault_key: str | None = None,
         storage_adapter: StorageAdapterProtocol | None = None,
         debounce_seconds: float = 5.0,
+        periodic_interval_seconds: float | None = None,
     ) -> None:
         self.project_root = (project_root or _PROJECT_ROOT).resolve()
         self.config_root_override = config_root.resolve() if config_root else None
@@ -336,6 +375,8 @@ class BackupManager:
         self._storage_adapter_override = storage_adapter
 
         self.debounce_seconds = max(0.05, float(debounce_seconds))
+        self._periodic_interval_override = periodic_interval_seconds
+        self.periodic_interval_seconds = resolve_backup_interval_seconds(periodic_interval_seconds)
         self._op_lock = threading.Lock()
         self._debounce_lock = threading.Lock()
         self._debounce_task: asyncio.Task[Any] | None = None
@@ -960,17 +1001,29 @@ class BackupManager:
         except Exception:
             pass
 
-    async def periodic_loop(self, interval_seconds: float = BACKUP_INTERVAL_SECONDS) -> None:
-        """Background periodic backup loop (default 900s = 15 minutes)."""
+    async def periodic_loop(self, interval_seconds: float | None = None) -> None:
+        """Background periodic backup loop (default 14400s = 4 hours, configurable via SUPABASE_BACKUP_INTERVAL_SECONDS)."""
+        effective_interval = resolve_backup_interval_seconds(
+            interval_seconds if interval_seconds is not None else self._periodic_interval_override
+        )
+        self.periodic_interval_seconds = effective_interval
+        _LOG.info(
+            "[backup] Periodic Supabase background backup enabled (every %s).",
+            format_interval_label(effective_interval),
+        )
         while not self._stopped:
-            next_ts = datetime.fromtimestamp(time.time() + interval_seconds, tz=timezone.utc).isoformat()
+            next_ts = datetime.fromtimestamp(time.time() + effective_interval, tz=timezone.utc).isoformat()
             self.status.next_scheduled_backup_at = next_ts
             try:
-                await asyncio.sleep(interval_seconds)
+                await asyncio.sleep(effective_interval)
                 if self._stopped:
                     break
                 if self.is_configured() and not self.status.uploads_blocked:
-                    await asyncio.to_thread(self.run_backup_now, reason="periodic_900s", max_retries=3)
+                    await asyncio.to_thread(
+                        self.run_backup_now,
+                        reason=f"periodic_{int(round(effective_interval))}s",
+                        max_retries=3,
+                    )
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1007,6 +1060,7 @@ class BackupManager:
             "last_backup_at": self.status.last_backup_at,
             "last_error_category": self.status.last_error_category,
             "next_scheduled_backup_at": self.status.next_scheduled_backup_at,
+            "periodic_interval_seconds": self.periodic_interval_seconds,
         }
 
 

@@ -31,7 +31,7 @@ FastAPI lifespan starts (app/main.py)
   │     └── Network/auth/both-bad error -> restore_failed=True, uploads_blocked=True
   ├── FridayAgent / PersistenceStore / MemoryStore / SuccessionManager init
   ├── TelegramBotService / TelegramVoiceClient / SchedulerService / ProactiveDaemon init
-  ├── Periodic Backup Loop (every 900s) + Debounced Write Triggers (vault / config / auth / succession)
+  ├── Periodic Backup Loop (every 4h / 14400s default, configurable via SUPABASE_BACKUP_INTERVAL_SECONDS) + Debounced Write Triggers (vault / config / auth / succession)
   └── yield (Serving traffic; /health exposes non-sensitive backup status)
 Shutdown (SIGTERM / FastAPI finally)
   ├── Cancel periodic & debounced tasks
