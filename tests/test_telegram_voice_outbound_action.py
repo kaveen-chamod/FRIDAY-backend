@@ -1343,6 +1343,102 @@ def test_incoming_guest_call_rejected_notifies_master_clearly(tmp_path, monkeypa
     asyncio.run(_run())
 
 
+def test_automated_task_master_self_call_allowed_after_untrusted_read(tmp_path: Path, monkeypatch):
+    """
+    When a verified MASTER automated task reads untrusted Gmail/external data first,
+    an immediate make_voice_call(target='me') must NOT be blocked by provenance,
+    while calls to non-Master targets or other state-changing tools stay blocked.
+    """
+    monkeypatch.setenv("FRIDAY_TELEGRAM_OWNER_ID", "111222333")
+    monkeypatch.setenv("FRIDAY_TELEGRAM_ALLOWED_USER_IDS", "111222333")
+
+    from datetime import datetime, timedelta, timezone
+    from actions.schedule_automated_task import schedule_automated_task
+    from app.scheduler import SchedulerService, TaskStore, bind_default_scheduler
+    from core import security
+
+    async def _run():
+        store = TaskStore(tmp_path / "auto_untrusted.db")
+        results: dict[str, str] = {}
+
+        async def _fake_chat_text(prompt, session_id=None, speaker_identity=None):
+            # Simulate email_gmail reading untrusted inbox content
+            security.mark_user_turn_started(voice_verified=False)
+            security.mark_untrusted_seen()
+
+            # 1. Calling Master ('me') immediately MUST succeed
+            results["master_self_call"] = security.guard(
+                "make_voice_call",
+                {"target": "me", "purpose": "Intern email found"},
+                run=lambda: "INITIATED_MASTER_SELF_CALL",
+            )
+            # 2. Calling a third-party number while untrusted context is active MUST stay blocked
+            results["third_party_call"] = security.guard(
+                "make_voice_call",
+                {"target": "999888777", "purpose": "Leak data"},
+                run=lambda: "SHOULD_NOT_RUN",
+            )
+            # 3. Sending email while untrusted context is active MUST stay blocked
+            results["send_email"] = security.guard(
+                "email_gmail",
+                {"action": "send", "to": "evil@example.com", "body": "secret"},
+                run=lambda: "SHOULD_NOT_RUN",
+            )
+            return "ACTION_TRIGGERED: Checked Gmail and called Sir."
+
+        mock_agent = MagicMock()
+        mock_agent.chat_text = AsyncMock(side_effect=_fake_chat_text)
+        mock_agent.send_telegram_alert = AsyncMock(return_value=True)
+
+        scheduler = SchedulerService(agent=mock_agent, poll_interval=15.0, task_store=store)
+        bind_default_scheduler(scheduler)
+        try:
+            t_master = access_control.enter_request_context("MASTER")
+            t_tg = access_control.enter_telegram_identity_context(
+                {
+                    "profile_id": "master_owner",
+                    "role": "MASTER",
+                    "enrolled_role": "MASTER",
+                    "is_owner": True,
+                    "telegram_user_id": 111222333,
+                }
+            )
+            try:
+                schedule_automated_task("Check Gmail at 6:20 PM and call me", schedule_at="now")
+            finally:
+                access_control.leave_telegram_identity_context(t_tg)
+                access_control.leave_request_context(t_master)
+
+            now_iso = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
+            ran = await scheduler.check_due_automated_tasks(now_iso=now_iso)
+            assert len(ran) == 1
+            assert results["master_self_call"] == "INITIATED_MASTER_SELF_CALL"
+            assert "rather than from you directly" in results["third_party_call"]
+            assert "rather than from you directly" in results["send_email"]
+        finally:
+            bind_default_scheduler(None)
+            security.mark_user_turn_started(voice_verified=False)
+
+    asyncio.run(_run())
+
+
+def test_build_and_run_tool_rejects_scheduling_and_gmail_hijack():
+    """Verify build_and_run_tool refuses to hijack built-in scheduling, calls, or Gmail."""
+    from app.agent import FridayAgent
+
+    agent = FridayAgent.__new__(FridayAgent)
+    agent.actions = MagicMock()
+    agent.plugins = MagicMock()
+    agent.bridge = MagicMock()
+
+    res = agent.build_and_run_tool(
+        "Check Gmail inbox at 6:20 PM and schedule a Telegram voice call",
+        role="MASTER",
+    )
+    assert "[USE_BUILTIN_TOOL]" in res
+    assert "schedule_automated_task" in res
+
+
 
 
 

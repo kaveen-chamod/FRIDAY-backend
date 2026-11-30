@@ -100,7 +100,7 @@ class SuccessionManager:
                     "at": float(time.time() if now is None else now),
                 }
             self._audit("heartbeat", "recorded", f"role={role}")
-            self._write(state)
+            self._write(state, notify_backup=False)
 
     def enroll_emergency_credential(
         self, role: str, profile_id: str, passphrase: str
@@ -423,7 +423,7 @@ class SuccessionManager:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise RuntimeError("Succession state is unreadable; operation denied.") from exc
 
-    def _write(self, state: dict[str, Any]) -> None:
+    def _write(self, state: dict[str, Any], *, notify_backup: bool = True) -> None:
         assert_safe_write_target(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
@@ -440,11 +440,12 @@ class SuccessionManager:
             if os.name != "nt":
                 temporary.chmod(0o600)
             os.replace(temporary, self.path)
-            try:
-                from app.backup_manager import notify_persistent_write
-                notify_persistent_write("succession_state")
-            except Exception:
-                pass
+            if notify_backup:
+                try:
+                    from app.backup_manager import notify_persistent_write
+                    notify_persistent_write("succession_state")
+                except Exception:
+                    pass
         except OSError as exc:
             raise RuntimeError("Could not persist succession state; operation denied.") from exc
         finally:

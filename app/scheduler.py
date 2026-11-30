@@ -1391,6 +1391,7 @@ class SchedulerService:
 
         from app import access_control
         from core import confirm as confirm_gate
+        from core import security
 
         for rec in due:
             aid = rec["auto_id"]
@@ -1435,10 +1436,14 @@ class SchedulerService:
                 "Run the required checks/tools right now.\n"
                 "- If this task is conditional (e.g. 'call only if raining') and the condition is NOT met, "
                 "do NOT place a call or bother the owner; reply starting with 'CONDITION_NOT_MET: '.\n"
+                "- If this task asks to call the owner/Master (and any condition is met), gather the required data "
+                "first and then immediately call `make_voice_call(target='me', purpose=<brief summary to speak on the call>)` "
+                "WITHOUT `schedule_at`.\n"
                 "- If the condition IS met or the scheduled task action ran, reply starting with 'ACTION_TRIGGERED: ' followed by a brief summary."
             )
 
             tok = access_control.enter_telegram_identity_context(identity)
+            auto_tok = security.enter_automated_task_context(caller_uid)
             try:
                 resp = await self.agent.chat_text(
                     prompt,
@@ -1485,6 +1490,7 @@ class SchedulerService:
                     error=str(exc),
                 )
             finally:
+                security.leave_automated_task_context(auto_tok)
                 access_control.leave_telegram_identity_context(tok)
 
         return executed

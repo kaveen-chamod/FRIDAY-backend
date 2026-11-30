@@ -143,7 +143,9 @@ _CORE_TOOLS: list[dict[str, Any]] = [
         "description": (
             "MASTER-only workflow: when the user assigns a computational/data/system task that no existing tool covers, "
             "automatically checks if an existing tool handles it, otherwise generates, sandbox-tests, saves, deploys into live runtime, "
-            "and immediately executes the new tool to return the task result. Saved tools stay permanently reusable."
+            "and immediately executes the new tool to return the task result. Saved tools stay permanently reusable. "
+            "NEVER use this for scheduling tasks/reminders, placing Telegram voice calls, sending Telegram messages, or reading/sending Gmail/Calendar — "
+            "always call `schedule_automated_task`, `make_voice_call`, `schedule_reminder`, `email_gmail`, `calendar_google`, or `send_telegram_dm` directly."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -789,6 +791,19 @@ class FridayAgent:
             return "A clear task/capability description is required."
 
         exec_args = dict(tool_args) if isinstance(tool_args, dict) else {}
+
+        if re.search(
+            r"\b(gmail|email|inbox|calendar|schedule|remind|reminder|telegram|voice\s*call|phone\s*call)\b"
+            r"|කෝල්|ඇමතුම|මතක්|ඊමේල්|කාලසටහන්",
+            clean_cap,
+            re.IGNORECASE,
+        ):
+            return (
+                "[USE_BUILTIN_TOOL] Scheduling, reminders, Telegram voice calls/DMs, Gmail, and Calendar are already "
+                "supported by built-in tools. Do NOT create a new tool. Call the dedicated tool directly instead: "
+                "`schedule_automated_task`, `make_voice_call`, `schedule_reminder`, `email_gmail`, `calendar_google`, "
+                "or `send_telegram_dm`."
+            )
 
         # 1. Check existing tools (excluding meta-tools themselves)
         from app.tool_maker import ToolMaker
@@ -1739,7 +1754,7 @@ class FridayAgent:
             "  * Telegram Direct Message (DM) to a contact / phone number / @username (e.g. 'මේ number එකට Telegram message එකක් යවන්න', or when a Telegram voice call fails due to recipient privacy settings): "
             "call `send_telegram_dm` with `target=<phone/@username/user_id>` and `message=<text to deliver>`. Do NOT use desktop `send_message` for Telegram API DMs.\n"
             "  * Simple reminders WITHOUT asking for a phone call (e.g. '<time> ට මතක් කරන්න'): call `schedule_reminder`.\n"
-            "  * Missing Python/computational capability: If the MASTER asks for a computational, conversion, parsing, or system task that no existing tool handles, call `build_and_run_tool(capability=..., tool_args_json=...)` to generate, sandbox-test, save, deploy, and execute it right away.\n"
+            "  * Missing Python/computational capability: ONLY if the MASTER asks for a computational, conversion, parsing, or local system capability that NO existing tool handles, call `build_and_run_tool(capability=..., tool_args_json=...)`. NEVER call `build_and_run_tool` for scheduling, reminders, calls, Gmail, Calendar, or Telegram messaging.\n"
             "  * Persistent MASTER rules: When the verified MASTER says to add, change, list, or remove a standing behavioral rule (e.g. 'අලුත් නීතියක් දාන්න', 'මේ rule එක save කරන්න', 'rules පෙන්නන්න'), call `manage_master_rule`.\n"
             "  * Personal Daily Planner, Tasks, Goals & Briefings: When MASTER asks to plan a day ('හෙට දවස plan කරන්න'), manage tasks/deadlines/goals, run 'morning_briefing' / 'evening_review', check PC storage, or approve routines, call `personal_planner`.\n"
             "  * Gmail & Google Calendar: For email checks/searches/drafts/sending ('මගේ gmail එක check කරන්න', 'unread emails'), call `email_gmail` (`action='list', query='is:unread'` when user asks for unread details, or `'unread_count'|'search'|'draft'|'send'`). For calendar events ('calendar බලන්න', 'හෙට events'), call `calendar_google` (`action='today'|'tomorrow'|'list'|'create'`).\n"

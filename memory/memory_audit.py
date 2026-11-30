@@ -2,10 +2,13 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 
 from memory.memory_manager import load_memory
+
+_LOG = logging.getLogger("friday.memory.audit")
 
 
 def history(memory_id: str) -> list[dict]:
@@ -190,3 +193,45 @@ def verify_chain() -> dict:
             return {"valid": False, "checked": checked, "legacy_unsigned": len(events) - checked,
                     "reason": "audit history differs from external anchor"}
     return {"valid": True, "checked": checked, "legacy_unsigned": len(events) - checked, "reason": "verified"}
+
+
+def heal_legacy_audit_mismatch_on_startup() -> bool:
+    """
+    Re-anchor and re-sign retained memory audit events at startup ONLY when the
+    persisted chain fails verification (for example after restoring long_term.db
+    from an archive that omitted config/memory_audit.key or .anchor).
+    """
+    report = verify_chain()
+    if report.get("valid"):
+        return False
+
+    reason = str(report.get("reason") or "unknown verification failure")
+    from memory import memory_manager as mm
+
+    key_path, anchor_path, _ = _anchor_paths()
+    mm._load_or_init_memory_audit_key(key_path)
+    try:
+        anchor_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    mem = mm.load_memory()
+    events = mem.get("memory_audit")
+    if not isinstance(events, list):
+        events = []
+        mem["memory_audit"] = events
+    mm._resign_audit(mem)
+    mm._append_audit(
+        mem,
+        "system",
+        "audit_reanchor",
+        "system",
+        f"Recovered legacy memory audit ledger on startup: {reason[:120]}",
+    )
+    mm.save_memory(mem)
+    _LOG.warning(
+        "[memory.audit] Re-anchored memory audit chain on startup (previous mismatch: %s; retained_events=%d).",
+        reason,
+        len(mem.get("memory_audit", [])),
+    )
+    return True

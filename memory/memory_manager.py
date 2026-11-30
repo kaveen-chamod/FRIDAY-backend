@@ -622,12 +622,37 @@ def _append_audit(memory: dict, memory_id: str, action: str, actor: str, reason:
     memory["memory_audit"] = events[-5000:]
 
 
+def _load_or_init_memory_audit_key(key_path: Path) -> bytes:
+    """Load memory_audit.key, or derive deterministically from MASTER_VAULT_KEY when available."""
+    if key_path.exists():
+        return key_path.read_bytes()
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    master_key = os.environ.get("MASTER_VAULT_KEY", "").strip()
+    if master_key:
+        key = hmac.new(
+            master_key.encode("utf-8"),
+            b"jarvis-memory-audit-hmac-v1",
+            hashlib.sha256,
+        ).digest()
+    else:
+        key = os.urandom(32)
+    temp = key_path.with_name(f".{key_path.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_bytes(key)
+        if os.name != "nt":
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+        os.replace(temp, key_path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return key
+
+
 def _audit_signature(event: dict) -> str:
     key_path = BASE_DIR / "config" / "memory_audit.key"
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    if not key_path.exists():
-        key_path.write_bytes(os.urandom(32))
-    key = key_path.read_bytes()
+    key = _load_or_init_memory_audit_key(key_path)
     payload = {key: value for key, value in event.items() if key != "hmac"}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hmac.new(key, canonical, hashlib.sha256).hexdigest()

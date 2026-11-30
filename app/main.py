@@ -461,6 +461,11 @@ async def lifespan(application: FastAPI):
     bind_default_backup_manager(backup_manager)
     application.state.backup_manager = backup_manager
     await asyncio.to_thread(backup_manager.restore_from_supabase)
+    try:
+        from memory.memory_audit import heal_legacy_audit_mismatch_on_startup
+        await asyncio.to_thread(heal_legacy_audit_mismatch_on_startup)
+    except Exception as exc:
+        _LOG.warning("Startup memory audit verification/healing skipped: %s", exc)
 
     telegram = None
     telegram_retry_task: asyncio.Task | None = None

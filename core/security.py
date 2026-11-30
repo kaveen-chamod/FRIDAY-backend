@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -93,6 +94,33 @@ _voice_id_required_cb: Optional[Callable[[], bool]] = None
 _voice_id_verifier_cb: Optional[Callable[[], bool]] = None
 _manual_user_turn = False
 _manual_user_turn_lock = threading.Lock()
+_automated_task_owner_id: ContextVar[int | None] = ContextVar("automated_task_owner_id", default=None)
+
+
+def enter_automated_task_context(owner_user_id: int) -> Token[int | None]:
+    """Bind the verified Master Telegram ID for a due automated task turn."""
+    return _automated_task_owner_id.set(int(owner_user_id))
+
+
+def leave_automated_task_context(token: Token[int | None]) -> None:
+    """Restore previous automated-task context on turn completion."""
+    _automated_task_owner_id.reset(token)
+
+
+def _is_automated_master_self_call(name: str, params: dict | None) -> bool:
+    """Return True only for an immediate Master self-call inside a verified automated task."""
+    if name != "make_voice_call":
+        return False
+    owner_id = _automated_task_owner_id.get()
+    if not isinstance(owner_id, int) or owner_id <= 0:
+        return False
+    cfg = params if isinstance(params, dict) else {}
+    if isinstance(cfg.get("parameters"), dict):
+        cfg = cfg["parameters"]
+    if str(cfg.get("schedule_at") or "").strip():
+        return False
+    raw_target = str(cfg.get("target") if cfg.get("target") is not None else "me").strip().lower()
+    return raw_target in {"", "me", "self", "owner", "myself", "master", "sir", str(owner_id)}
 
 
 def bind(
@@ -860,7 +888,10 @@ def guard(name: str, params: dict, run: Callable[[], str]) -> str:
     # 1) provenance check — a state-changing action should not fire off the
     #    back of content Jarvis merely read (a web page, email, OCR, or file)
     #    without a fresh word from the actual user in this turn.
-    if tier in (TIER_SENSITIVE, TIER_DANGEROUS) and _untrusted_context():
+    #    Exception: a verified Master automated task explicitly calling the
+    #    Master owner himself (`make_voice_call` target='me') after fetching data.
+    automated_self_call = _is_automated_master_self_call(name, params)
+    if tier in (TIER_SENSITIVE, TIER_DANGEROUS) and _untrusted_context() and not automated_self_call:
         audit("call", name, tier, "denied", "triggered while untrusted content was in context")
         _log(f"BLOCKED '{name}' — state change requested after reading external content, "
              f"no fresh user instruction this turn.")
@@ -874,7 +905,7 @@ def guard(name: str, params: dict, run: Callable[[], str]) -> str:
     # checked in main.py, while a deliberate click remains the manual fallback.
     # Typed commands and authenticated paired-phone commands are marked as
     # deliberate manual input by main.py.
-    if tier == TIER_SENSITIVE and _voice_id_is_required():
+    if tier == TIER_SENSITIVE and _voice_id_is_required() and not automated_self_call:
         if not _voice_id_authorized():
             audit("call", name, tier, "denied", "Voice ID did not match or was unavailable")
             _log(f"VOICE ID blocked '{name}' — no owner speaker match.")

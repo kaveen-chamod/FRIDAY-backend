@@ -142,10 +142,16 @@ _EXCLUDED_DIR_PARTS = frozenset({
 _ARCHIVE_SECURITY_AUDIT_REL = "security_audit/audit_log.jsonl"
 _ARCHIVE_AUDIT_KEY_REL = "security_audit/audit_hmac.key"
 _ARCHIVE_AUDIT_CHECKPOINT_REL = "security_audit/audit_checkpoint.json"
-_ALLOWED_AUDIT_ARCHIVE_RELS = frozenset({
+_ARCHIVE_MEMORY_AUDIT_KEY_REL = "config/memory_audit.key"
+_ARCHIVE_MEMORY_AUDIT_ANCHOR_REL = "config/memory_audit.anchor"
+_ALLOWED_SECURITY_AUDIT_RELS = frozenset({
     _ARCHIVE_SECURITY_AUDIT_REL,
     _ARCHIVE_AUDIT_KEY_REL,
     _ARCHIVE_AUDIT_CHECKPOINT_REL,
+})
+_ALLOWED_AUDIT_ARCHIVE_RELS = _ALLOWED_SECURITY_AUDIT_RELS | frozenset({
+    _ARCHIVE_MEMORY_AUDIT_KEY_REL,
+    _ARCHIVE_MEMORY_AUDIT_ANCHOR_REL,
 })
 
 
@@ -516,6 +522,13 @@ class BackupManager:
                         _add(p, f"{prefix}/{p.name}", "config_json")
                     elif low.endswith(".session"):
                         _add(p, f"{prefix}/{p.name}", "telethon_session")
+            for fname, rel in (
+                ("memory_audit.key", _ARCHIVE_MEMORY_AUDIT_KEY_REL),
+                ("memory_audit.anchor", _ARCHIVE_MEMORY_AUDIT_ANCHOR_REL),
+            ):
+                p = proj_cfg / fname
+                if p.is_file():
+                    _add(p, rel, "security_audit")
 
         # 4. Succession State JSON
         state_root = self._resolve_state_root()
@@ -546,7 +559,7 @@ class BackupManager:
         if _is_forbidden_relpath(norm):
             raise BackupIntegrityError(f"Refusing unsafe or forbidden archive path: '{rel_path}'")
 
-        if norm in _ALLOWED_AUDIT_ARCHIVE_RELS:
+        if norm in _ALLOWED_SECURITY_AUDIT_RELS:
             audit_target = self._resolve_audit_log_path()
             if audit_target is None:
                 raise BackupIntegrityError("Security audit log destination unavailable.")

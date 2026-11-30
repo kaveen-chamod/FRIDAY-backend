@@ -636,3 +636,78 @@ def test_periodic_backup_interval_default_env_override_and_startup_log(
     asyncio.run(_check_env_override_log())
     assert mgr.periodic_interval_seconds == 1800.0
     assert any("every 30m / 1800s" in rec.message for rec in caplog.records)
+
+
+def test_memory_audit_key_backup_heal_and_succession_heartbeat_no_backup_spam(
+    tmp_path: Path, monkeypatch
+):
+    """
+    Verify:
+    1. BackupManager safely includes config/memory_audit.key and config/memory_audit.anchor.
+    2. heal_legacy_audit_mismatch_on_startup() repairs a key-mismatched memory audit chain.
+    3. SuccessionManager.heartbeat() does not trigger backup uploads on every message turn.
+    """
+    from app.backup_manager import _is_forbidden_relpath
+    from app.succession import SuccessionManager
+    from memory import memory_audit, memory_manager as mm
+
+    # 1. Forbidden path rules keep arbitrary .key blocked while allowing memory_audit key/anchor
+    assert _is_forbidden_relpath("config/memory_audit.key") is False
+    assert _is_forbidden_relpath("config/memory_audit.anchor") is False
+    assert _is_forbidden_relpath("config/random_secret.key") is True
+
+    # 2. Seed an isolated memory DB, sign an event with an OLD random key, then lose/replace the key
+    base_dir = tmp_path / "mem_ws"
+    (base_dir / "config").mkdir(parents=True, exist_ok=True)
+    mem_path = base_dir / "memory" / "long_term.json"
+    mem_path.parent.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(mm, "BASE_DIR", base_dir)
+    monkeypatch.setattr(mm, "MEMORY_PATH", mem_path)
+    monkeypatch.setenv("MASTER_VAULT_KEY", "PersistentRenderMasterKey!")
+
+    old_key = b"Z" * 32
+    key_path = base_dir / "config" / "memory_audit.key"
+    key_path.write_bytes(old_key)
+    mem = mm._empty_memory()
+    mm._append_audit(mem, "mem-old", "create", "system", "legacy entry")
+    mm.save_memory(mem)
+    assert memory_audit.verify_chain()["valid"] is True
+
+    # Simulate container restore where memory_audit.key was lost/rotated
+    key_path.unlink()
+    assert memory_audit.verify_chain()["valid"] is False
+
+    # Startup healing must recover cleanly so subsequent save_memory() works
+    assert memory_audit.heal_legacy_audit_mismatch_on_startup() is True
+    assert memory_audit.verify_chain()["valid"] is True
+
+    loaded = mm.load_memory()
+    loaded["family_shared_history"] = [{"speaker": "Kaveen (MASTER)", "text": "Hello"}]
+    mm.save_memory(loaded)
+    assert memory_audit.verify_chain()["valid"] is True
+
+    # Verify backup archive preserves config/memory_audit.key & config/memory_audit.anchor
+    ws = tmp_path / "ws_mem_bk"
+    audit_file = tmp_path / "ext_mem_bk" / "audit_log.jsonl"
+    _seed_workspace(ws, audit_file)
+    (ws / "config" / "memory_audit.key").write_bytes(key_path.read_bytes())
+    (ws / "config" / "memory_audit.anchor").write_text(
+        (base_dir / "config" / "memory_audit.anchor").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    bucket = InMemoryPrivateBucket()
+    mgr = _make_mgr(ws, audit_file, bucket)
+    _, manifest = mgr.build_encrypted_archive()
+    archived_paths = {f["path"] for f in manifest["files"]}
+    assert "config/memory_audit.key" in archived_paths
+    assert "config/memory_audit.anchor" in archived_paths
+
+    # 3. Succession heartbeat must NOT call notify_persistent_write
+    succ = SuccessionManager(path=tmp_path / "succ" / "succession_state.json")
+    calls: list[str] = []
+    monkeypatch.setattr("app.backup_manager.notify_persistent_write", lambda reason="write": calls.append(reason))
+    succ.heartbeat("MASTER", "master_owner")
+    assert calls == []
+    succ.enroll_emergency_credential("BROTHER", "brother_1", "StrongEmergencyPassphrase123!")
+    assert calls == ["succession_state"]
