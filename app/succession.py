@@ -440,6 +440,11 @@ class SuccessionManager:
             if os.name != "nt":
                 temporary.chmod(0o600)
             os.replace(temporary, self.path)
+            try:
+                from app.backup_manager import notify_persistent_write
+                notify_persistent_write("succession_state")
+            except Exception:
+                pass
         except OSError as exc:
             raise RuntimeError("Could not persist succession state; operation denied.") from exc
         finally:

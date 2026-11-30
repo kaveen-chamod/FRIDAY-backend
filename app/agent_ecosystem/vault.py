@@ -42,6 +42,14 @@ def mask_secret_summary(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _trigger_backup(reason: str) -> None:
+    try:
+        from app.backup_manager import notify_persistent_write
+        notify_persistent_write(reason)
+    except Exception:
+        pass
+
+
 class EncryptedCredentialVault:
     """Per-agent encrypted credential and Playwright session state manager."""
 
@@ -139,6 +147,7 @@ class EncryptedCredentialVault:
             message=f"Registered encrypted credential '{cid}' for provider '{provider}'.",
             metadata={"cred_id": cid, "provider": provider, "username": username, "mfa_required": mfa_required},
         )
+        _trigger_backup("vault_register")
         return self._sanitize_ref(ref)
 
     @staticmethod
@@ -220,6 +229,7 @@ class EncryptedCredentialVault:
             event_type="BROWSER_SESSION_SAVED",
             message=f"Encrypted Playwright session state updated for '{cred_id}'.",
         )
+        _trigger_backup("vault_browser_state")
 
     def revoke_credential(self, *, agent_id: str, tenant_id: str, cred_id: str) -> bool:
         ref = self.store.get_credential_reference(cred_id, agent_id=agent_id, tenant_id=tenant_id)
@@ -239,4 +249,5 @@ class EncryptedCredentialVault:
                 event_type="CREDENTIAL_REVOKED",
                 message=f"Revoked and wiped encrypted credential '{cred_id}'.",
             )
+            _trigger_backup("vault_revoke")
         return ok

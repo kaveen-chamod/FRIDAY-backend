@@ -85,6 +85,11 @@ def get_credentials():
         try:
             creds.refresh(Request())
             token_file.write_text(creds.to_json(), encoding="utf-8")
+            try:
+                from app.backup_manager import notify_persistent_write
+                notify_persistent_write("google_token_refresh")
+            except Exception:
+                pass
             return creds
         except Exception:
             creds = None
@@ -100,6 +105,11 @@ def get_credentials():
     flow = InstalledAppFlow.from_client_secrets_file(str(creds_file), SCOPES)
     creds = flow.run_local_server(port=0)
     token_file.write_text(creds.to_json(), encoding="utf-8")
+    try:
+        from app.backup_manager import notify_persistent_write
+        notify_persistent_write("google_token_oauth")
+    except Exception:
+        pass
     return creds
 
 

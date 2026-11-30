@@ -53,6 +53,11 @@ def _write_config(data: dict, indent: int = 4) -> None:
                 os.fsync(stream.fileno())
             os.replace(temp, CONFIG_FILE)
             try:
+                from app.backup_manager import notify_persistent_write
+                notify_persistent_write("config_api_keys")
+            except Exception:
+                pass
+            try:
                 os.chmod(CONFIG_FILE, 0o600)
             except OSError:
                 pass

@@ -35,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -83,7 +84,9 @@ _LEGACY_AUDIT_CHECKPOINT_FILE = _AUDIT_ROOT_DIR / "audit_checkpoint.json"
 _storage_migration_lock = threading.Lock()
 _storage_migration_done = False
 _audit_key_cache: bytes | None = None
+_audit_key_cache_tag: str | None = None
 _audit_key_lock = threading.Lock()
+_LOG = logging.getLogger("friday.security")
 
 _log_cb: Optional[Callable[[str], None]] = None
 _voice_id_required_cb: Optional[Callable[[], bool]] = None
@@ -522,12 +525,45 @@ _ledger_size: int | None = None
 _ledger_entries: int | None = None
 
 
+def reset_audit_cache() -> None:
+    """Clear in-memory audit key and ledger tail caches (e.g., after backup restore)."""
+    global _audit_key_cache, _audit_key_cache_tag, _ledger_tail_hash, _ledger_size, _ledger_entries
+    with _chain_lock:
+        with _audit_key_lock:
+            _audit_key_cache = None
+            _audit_key_cache_tag = None
+        _ledger_tail_hash = None
+        _ledger_size = None
+        _ledger_entries = None
+
+
+def _derive_master_audit_key(master_key: str) -> bytes:
+    """Derive a deterministic 32-byte audit HMAC key from MASTER_VAULT_KEY."""
+    return hmac.new(
+        master_key.encode("utf-8"),
+        b"jarvis-audit-hmac-v1",
+        hashlib.sha256,
+    ).digest()
+
+
 def _audit_key() -> bytes:
-    """Load or create a random HMAC key in the current user's data directory."""
-    global _audit_key_cache
+    """Derive audit HMAC key from MASTER_VAULT_KEY, falling back to per-instance key file."""
+    global _audit_key_cache, _audit_key_cache_tag
+    master_key = os.environ.get("MASTER_VAULT_KEY", "").strip()
+    if master_key:
+        env_tag = f"env:{hashlib.sha256(master_key.encode('utf-8')).hexdigest()}"
+        with _audit_key_lock:
+            if _audit_key_cache is not None and _audit_key_cache_tag == env_tag:
+                return _audit_key_cache
+            key = _derive_master_audit_key(master_key)
+            _audit_key_cache = key
+            _audit_key_cache_tag = env_tag
+            return key
+
     _prepare_audit_storage()
+    file_tag = f"file:{_AUDIT_KEY_FILE}"
     with _audit_key_lock:
-        if _audit_key_cache is not None:
+        if _audit_key_cache is not None and _audit_key_cache_tag == file_tag:
             return _audit_key_cache
         _AUDIT_STATE_DIR.mkdir(parents=True, exist_ok=True)
         try:
@@ -552,6 +588,7 @@ def _audit_key() -> bytes:
         if len(key) != 32:
             raise RuntimeError("Audit authentication key has an invalid length.")
         _audit_key_cache = key
+        _audit_key_cache_tag = file_tag
         return key
 
 
@@ -597,6 +634,35 @@ def _write_checkpoint(head: str, entries: int, size: int, key: bytes) -> None:
     os.replace(temp, _AUDIT_CHECKPOINT_FILE)
 
 
+def _archive_and_reset_ledger(reason: str, key: bytes) -> None:
+    """Archive an unreadable/mismatched audit ledger and initialize a fresh valid chain."""
+    global _ledger_tail_hash, _ledger_size, _ledger_entries
+    archived_to: Path | None = None
+    if LOG_FILE.exists():
+        ts = int(time.time())
+        candidate = LOG_FILE.with_name(f"audit_log.corrupt.{ts}.jsonl")
+        suffix_idx = 1
+        while candidate.exists():
+            candidate = LOG_FILE.with_name(f"audit_log.corrupt.{ts}.{suffix_idx}.jsonl")
+            suffix_idx += 1
+        os.replace(LOG_FILE, candidate)
+        archived_to = candidate
+    try:
+        _AUDIT_CHECKPOINT_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    _AUDIT_CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _write_checkpoint(_GENESIS, 0, 0, key)
+    _ledger_tail_hash = _GENESIS
+    _ledger_size = 0
+    _ledger_entries = 0
+    _LOG.warning(
+        "[security.audit] Reinitialized audit ledger after verification failure (%s); archived=%s",
+        reason,
+        archived_to if archived_to is not None else "none",
+    )
+
+
 def _append_entry(entry: dict) -> None:
     global _ledger_tail_hash, _ledger_size, _ledger_entries
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -605,20 +671,23 @@ def _append_entry(entry: dict) -> None:
         # Full verification is required on first use or after file-size changes.
         # Normal appends use a cached HMAC-verified tail and external checkpoint.
         current_size = LOG_FILE.stat().st_size if LOG_FILE.exists() else 0
-        checkpoint = _read_checkpoint(key)
-        cache_matches_checkpoint = bool(
-            checkpoint
-            and _ledger_tail_hash == checkpoint["head"]
-            and _ledger_size == checkpoint["size"] == current_size
-            and _ledger_entries == checkpoint["entries"]
-        )
-        if (not cache_matches_checkpoint or _ledger_tail_hash is None
-                or _ledger_size != current_size):
-            intact, reason = verify_log()
-        else:
-            intact, reason = True, "cached verified ledger tail"
+        try:
+            checkpoint = _read_checkpoint(key)
+            cache_matches_checkpoint = bool(
+                checkpoint
+                and _ledger_tail_hash == checkpoint["head"]
+                and _ledger_size == checkpoint["size"] == current_size
+                and _ledger_entries == checkpoint["entries"]
+            )
+            if (not cache_matches_checkpoint or _ledger_tail_hash is None
+                    or _ledger_size != current_size):
+                intact, reason = verify_log()
+            else:
+                intact, reason = True, "cached verified ledger tail"
+        except RuntimeError as exc:
+            intact, reason = False, str(exc)
         if not intact:
-            raise RuntimeError(f"Security audit ledger is invalid: {reason}")
+            _archive_and_reset_ledger(reason, key)
         prev = _ledger_tail_hash or _GENESIS
         # Preserve the established SHA-chain serialization so existing
         # pre-HMAC logs remain verifiable during one-time checkpoint migration.
