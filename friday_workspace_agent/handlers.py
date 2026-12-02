@@ -251,7 +251,7 @@ class WorkspaceHandler:
         return {
             "path": rel_path.replace("\\", "/"),
             "content": sanitized_text,
-            "size": len(sanitized_text),
+            "size": file_size,
             "sha256": file_hash,
             "is_redacted": sanitized_text != raw_text,
         }

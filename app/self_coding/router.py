@@ -343,7 +343,12 @@ async def inspect_workspace_tree(
         from friday_workspace_agent.config import WorkspaceConfig
         from friday_workspace_agent.handlers import WorkspaceHandler
         handler = WorkspaceHandler(WorkspaceConfig(workspace_root=engine.workspace_root))
-        return handler.handle_list_files(payload.model_dump())
+        try:
+            return handler.handle_list_files(payload.model_dump())
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     try:
         return await bridge.send_command(workspace_id, "list_files", payload.model_dump())
     except WorkspaceOfflineError as exc:
@@ -906,12 +911,20 @@ async def explain_code(
 ) -> dict[str, str]:
     """Generates an architectural explanation of a workspace file or module."""
     try:
-        # Resolve content
+        # Resolve content through WorkspaceHandler to enforce root containment, Category C guards, size limit, and redaction
         if payload.workspace_type == "cloud":
-            path_obj = (dev_engine.workspace_root / payload.path.replace("\\", "/").strip().lstrip("/")).resolve()
-            if not path_obj.is_file():
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"File not found: {payload.path}")
-            content = path_obj.read_text(encoding="utf-8", errors="replace")
+            from friday_workspace_agent.config import WorkspaceConfig
+            from friday_workspace_agent.handlers import WorkspaceHandler
+            handler = WorkspaceHandler(WorkspaceConfig(workspace_root=dev_engine.workspace_root))
+            try:
+                res = handler.handle_read_file({"path": payload.path})
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+            content = res.get("content", "")
         else:
             ws_id = payload.workspace_id or "laptop_primary"
             if not dev_engine.bridge_manager.is_agent_online(ws_id):

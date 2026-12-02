@@ -12,8 +12,9 @@ import httpx
 
 from app import access_control
 from app.main import app
+from app.self_coding.development_engine import DevelopmentEngine
 from app.self_coding.patch_engine import PatchEngine
-from app.self_coding.router import set_patch_engine
+from app.self_coding.router import set_development_engine, set_patch_engine
 
 
 class SelfCodingRouterTests(unittest.IsolatedAsyncioTestCase):
@@ -237,6 +238,61 @@ class SelfCodingRouterTests(unittest.IsolatedAsyncioTestCase):
             resp = await self.client.get("/api/self-coding/status", headers=self.auth_headers)
             self.assertEqual(resp.status_code, 423)
             self.assertIn("SANCTUARY_LOCKDOWN", resp.json()["detail"])
+
+    async def test_cloud_read_tree_and_explain_enforce_category_c_and_traversal(self) -> None:
+        """
+        /read, /tree, and /dev/explain must all reject Category C secrets and path traversal,
+        while /read exposes safe source files with accurate byte size and secret redaction.
+        """
+        (self.workspace_root / ".env").write_text("MASTER_VAULT_KEY=topsecret\n", encoding="utf-8")
+        vault_dir = self.workspace_root / "agent_storage" / "vault"
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        (vault_dir / "cred.vault.enc").write_text("encdata", encoding="utf-8")
+        (self.workspace_root / "google_token.json").write_text('{"token":"abc"}', encoding="utf-8")
+        (self.workspace_root / "app" / "has_secret.py").write_text(
+            'API_KEY = "sk-1234567890abcdef1234567890"\nprint("ok")\n',
+            encoding="utf-8",
+        )
+
+        dev_eng = DevelopmentEngine(workspace_root=self.workspace_root, patch_engine=self.engine)
+        set_development_engine(dev_eng)
+        try:
+            # Safe read succeeds with redaction & exact raw byte size
+            read_ok = await self.client.post(
+                "/api/self-coding/workspaces/cloud/read",
+                headers=self.auth_headers,
+                json={"path": "app/has_secret.py"},
+            )
+            self.assertEqual(read_ok.status_code, 200)
+            body = read_ok.json()
+            self.assertTrue(body["is_redacted"])
+            self.assertNotIn("sk-1234567890", body["content"])
+            self.assertEqual(body["size"], (self.workspace_root / "app" / "has_secret.py").stat().st_size)
+
+            # Sensitive files and traversal blocked on /read, /tree, and /dev/explain
+            for forbidden in (".env", "agent_storage/vault/cred.vault.enc", "google_token.json", "../outside.txt"):
+                r_read = await self.client.post(
+                    "/api/self-coding/workspaces/cloud/read",
+                    headers=self.auth_headers,
+                    json={"path": forbidden},
+                )
+                self.assertEqual(r_read.status_code, 403, f"/read allowed {forbidden}")
+
+                r_explain = await self.client.post(
+                    "/api/self-coding/dev/explain",
+                    headers=self.auth_headers,
+                    json={"path": forbidden, "workspace_type": "cloud"},
+                )
+                self.assertEqual(r_explain.status_code, 403, f"/dev/explain allowed {forbidden}")
+
+            r_tree_forbidden = await self.client.post(
+                "/api/self-coding/workspaces/cloud/tree",
+                headers=self.auth_headers,
+                json={"relative_path": "../"},
+            )
+            self.assertEqual(r_tree_forbidden.status_code, 403)
+        finally:
+            set_development_engine(None)
 
 
 if __name__ == "__main__":
