@@ -229,6 +229,7 @@ class DevJobResponse(BaseModel):
     diffs: list[dict[str, Any]] = Field(default_factory=list)
     validation: Optional[dict[str, Any]] = None
     tests_run: Optional[dict[str, Any]] = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
     error: Optional[str] = None
 
 

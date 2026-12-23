@@ -10,8 +10,11 @@
 # PyQt6 and numpy also carry the holographic avatar: the head is rendered in
 # software with QPainter and posed with numpy, so the face costs no extra
 # package, no OpenGL and no GPU. Nothing below was added for it.
-PyQt6>=6.6,<7
-PyQt6-WebEngine>=6.6,<7
+# Keep Qt and WebEngine native DLLs on the same release.
+PyQt6==6.11.0
+PyQt6-Qt6==6.11.2
+PyQt6-WebEngine==6.11.0
+PyQt6-WebEngine-Qt6==6.11.2
 sounddevice>=0.4,<1
 numpy>=1.24,<3
 google-genai>=2.8.0,<3
@@ -21,6 +24,7 @@ anthropic>=0.49,<2
 
 # ── Web search & browser control ──────────────────────────────────────────────
 requests>=2.31,<3
+urllib3>=2.2,<3
 beautifulsoup4>=4.12,<5
 playwright>=1.40,<2
 
@@ -86,6 +90,7 @@ ddgs>=9,<10                  # web_search — the maintained successor to
                              # duckduckgo-search, which is tried first and
                              # falls back to the old name automatically
 pdfplumber                   # file_processor — PDF text and tables
+pypdfium2>=4.30,<6           # private workspace PDF text previews
 PyPDF2                       # file_processor — PDF fallback reader
 python-docx                  # file_processor — .docx reading
 paho-mqtt>=2,<3               # printer_control plugin — MQTT printers

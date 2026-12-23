@@ -138,6 +138,7 @@ class CreateFromPromptRequest(BaseModel):
 
 
 class ApproveAgentRequest(BaseModel):
+    expected_version: int | None = None
     tenant_id: str = "master_default"
     master_passphrase: str = ""
 
@@ -151,6 +152,7 @@ class LifecycleRequest(BaseModel):
 
 
 class RunAgentRequest(BaseModel):
+    use_provider: bool = False
     tenant_id: str = "master_default"
     task_prompt: str = ""
     tool_name: str | None = None
@@ -220,6 +222,8 @@ def api_list_agents(
     status_filter: str | None = None,
     _: dict[str, Any] = Depends(require_master_speaker),
 ) -> dict[str, Any]:
+    if not tenant_id.strip():
+        raise HTTPException(400, "Tenant required.")
     agents = _get_store().list_agent_records(tenant_id=tenant_id, status=status_filter)
     return {"agents": agents}
 
@@ -260,6 +264,45 @@ def api_create_from_prompt(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+class TeamReport(BaseModel):
+    tenant_id: str = "master_default"
+    editor_id: str
+    writer_id: str
+    text: str = Field(min_length=1, max_length=3000)
+
+
+class AgentScope(BaseModel):
+    tenant_id: str = "master_default"
+    version: int
+    tools: list[str]
+    skills: list[str]
+
+
+@router.post("/team/report")
+def api_team_report(payload: TeamReport, _: dict = Depends(require_master_speaker)):
+    try:
+        return _get_runtime().team_report(**payload.model_dump())
+    except AgentRuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/{agent_id}/scope")
+def api_stage_scope(agent_id: str, payload: AgentScope, _: dict = Depends(require_master_speaker)):
+    factory = _get_factory()
+    rec = factory.store.get_agent_record(agent_id, tenant_id=payload.tenant_id)
+    if not rec or rec["version"] != payload.version or rec["status"] == "ARCHIVED":
+        raise HTTPException(409, "Refresh the selected agent.")
+    tpl = get_template(rec["template_id"])
+    if not tpl or not set(payload.tools).issubset(tpl["allowed_tools"]) or not set(payload.skills).issubset(tpl["allowed_skills"]):
+        raise HTTPException(400, "Choose only template tools and skills.")
+    try:
+        return {"agent":factory.update_agent_config(agent_id, {
+            "allowed_tools":payload.tools, "allowed_skills":list(dict.fromkeys(payload.skills))
+        }, tenant_id=payload.tenant_id, notes="Owner scope review")}
+    except AgentFactoryError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get("/{agent_id}")
 def api_get_agent(
     agent_id: str,
@@ -270,8 +313,13 @@ def api_get_agent(
     rec = store.get_agent_record(agent_id, tenant_id=tenant_id)
     if not rec:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
+    try:
+        checks = {"valid":True, **_get_factory().check_configuration(rec)}
+    except AgentFactoryError as exc:
+        checks = {"valid":False, "reason":str(exc)}
     return {
         "agent": rec,
+        "checks": checks,
         "runs": store.list_agent_runs(agent_id=agent_id, limit=25),
         "approvals": store.list_agent_approvals(agent_id=agent_id, status=None),
         "logs": store.list_agent_activity_logs(agent_id=agent_id, tenant_id=tenant_id, limit=30),
@@ -292,6 +340,7 @@ def api_approve_agent(
             agent_id,
             tenant_id=payload.tenant_id,
             approved_by=str(claims.get("profile_id") or "MASTER"),
+            expected_version=payload.expected_version,
         )
         return {"agent": rec}
     except AgentFactoryError as exc:
@@ -335,6 +384,7 @@ def api_run_agent_task(
             agent_id=agent_id,
             tenant_id=payload.tenant_id,
             task_prompt=payload.task_prompt,
+            use_provider=payload.use_provider,
             tool_name=payload.tool_name,
             tool_args=payload.tool_args,
             approval_id=payload.approval_id,

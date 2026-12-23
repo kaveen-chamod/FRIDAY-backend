@@ -48,6 +48,7 @@ MEMORY_PATH      = Path(
     os.environ.get("FRIDAY_MEMORY_PATH", BASE_DIR / "memory" / "long_term.json")
 ).expanduser().resolve(strict=False)
 _lock            = Lock()
+_last_saved_memory_digest: dict[str, str] = {}
 MAX_VALUE_LENGTH = 380
 
 # ── Why there are two very different numbers here ────────────────────────────
@@ -112,14 +113,7 @@ def load_memory() -> dict:
             if stored is not None:
                 return _migrate_memory_data(stored)
             if not MEMORY_PATH.exists():
-                try:
-                    from memory.persistence import get_persistence_store
-                    cloud_snapshot = get_persistence_store().load_memory_snapshot()
-                    if cloud_snapshot and isinstance(cloud_snapshot, dict):
-                        save_snapshot(MEMORY_PATH, cloud_snapshot)
-                        return _migrate_memory_data(cloud_snapshot)
-                except Exception:
-                    pass
+                # Cloud memory is hydrated by startup reconciliation, never on a chat turn.
                 return _empty_memory()
             data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -302,25 +296,44 @@ def batch_memory_sync():
 def save_memory(memory: dict, force_remote_snapshot: bool = False) -> None:
     if not isinstance(memory, dict):
         return
-    memory = _trim_to_limit(memory)
+    memory = _trim_to_limit(copy.deepcopy(memory))
+    digest = hashlib.sha256(
+        json.dumps(
+            memory, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+        ).encode("utf-8")
+    ).hexdigest()
 
     in_batch = getattr(_batch_sync_local, "in_batch", False)
     if in_batch and not force_remote_snapshot:
-        with _lock:
-            from memory.memory_store import save_snapshot
-            save_snapshot(MEMORY_PATH, memory)
-            _batch_sync_local.pending_memory = memory
-            _batch_sync_local.dirty = True
+        previous = getattr(_batch_sync_local, "pending_memory", None)
+        if previous is not None:
+            previous_digest = hashlib.sha256(
+                json.dumps(
+                    previous, ensure_ascii=False, sort_keys=True,
+                    separators=(",", ":"), default=str,
+                ).encode("utf-8")
+            ).hexdigest()
+            if previous_digest == digest:
+                return
+        _batch_sync_local.pending_memory = memory
+        _batch_sync_local.dirty = True
         return
 
     with _lock:
+        memory_key = str(MEMORY_PATH)
+        if _last_saved_memory_digest.get(memory_key) == digest:
+            return
         from memory.memory_store import save_snapshot
         save_snapshot(MEMORY_PATH, memory)
+        _last_saved_memory_digest[memory_key] = digest
         try:
             from memory.persistence import get_persistence_store
             get_persistence_store().save_memory_snapshot(memory)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning(
+                "Local memory snapshot saved, but synchronization could not be queued: %s",
+                type(exc).__name__,
+            )
 
 
 def _create_migration_backup(path: Path) -> Path:

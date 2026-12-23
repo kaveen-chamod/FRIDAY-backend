@@ -189,20 +189,62 @@ class StorageAdapterProtocol(Protocol):
 
 
 def _is_not_found_exception(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    if any(tok in msg for tok in ("not found", "object not found", "404", "no such")):
+    status = _extract_storage_status_code(exc)
+    if status == 404:
         return True
-    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
-    return str(status) == "404"
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("not found", "object not found", "404", "no such"))
+
+
+def _extract_storage_status_code(exc: Exception) -> int | None:
+    for attr in ("status_code", "status", "code"):
+        raw = getattr(exc, attr, None)
+        if raw is not None:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _is_transient_storage_error(exc: Exception) -> bool:
+    """Retry only on transient 5xx/52x server or network/timeout errors, never on 4xx."""
+    status = _extract_storage_status_code(exc)
+    if status is not None:
+        return status >= 500 or status == 429
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("401", "403", "unauthorized", "forbidden", "invalid jwt")):
+        return False
+    return any(tok in msg for tok in ("500", "502", "503", "504", "526", "timeout", "timed out", "temporarily", "internal server error"))
+
+
+def _safe_storage_error_summary(exc: Exception) -> str:
+    """Return a sanitized error summary without leaking URLs, keys, or tokens."""
+    status = _extract_storage_status_code(exc)
+    if status is not None:
+        return f"{type(exc).__name__}(status={status})"
+    return type(exc).__name__
 
 
 class SupabaseStorageAdapter:
     """Official supabase-py Private Storage bucket client wrapper."""
 
-    def __init__(self, supabase_url: str, service_role_key: str, bucket_name: str) -> None:
+    def __init__(
+        self,
+        supabase_url: str,
+        service_role_key: str,
+        bucket_name: str,
+        *,
+        max_attempts: int = 3,
+        retry_base_delay: float = 0.5,
+    ) -> None:
         self.supabase_url = supabase_url.strip()
         self.service_role_key = service_role_key.strip()
         self.bucket_name = bucket_name.strip() or DEFAULT_BACKUP_BUCKET
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
         self._client: Any = None
         self._lock = threading.Lock()
 
@@ -210,7 +252,30 @@ class SupabaseStorageAdapter:
         with self._lock:
             if self._client is None:
                 from supabase import create_client
-                self._client = create_client(self.supabase_url, self.service_role_key)
+                from supabase.lib.client_options import SyncClientOptions
+
+                try:
+                    timeout = int(
+                        max(
+                            1,
+                            min(
+                                30,
+                                float(os.environ.get(
+                                    "SUPABASE_BACKUP_REQUEST_TIMEOUT_SECONDS", "5"
+                                )),
+                            ),
+                        )
+                    )
+                except ValueError:
+                    timeout = 5
+                self._client = create_client(
+                    self.supabase_url,
+                    self.service_role_key,
+                    options=SyncClientOptions(
+                        storage_client_timeout=timeout,
+                        postgrest_client_timeout=timeout,
+                    ),
+                )
             return self._client.storage.from_(self.bucket_name)
 
     def object_exists(self, object_name: str) -> bool:
@@ -224,32 +289,73 @@ class SupabaseStorageAdapter:
         except Exception as exc:
             if _is_not_found_exception(exc):
                 return False
-            raise BackupTransportError(f"Failed to query Supabase Storage bucket '{self.bucket_name}': {type(exc).__name__}") from exc
+            raise BackupTransportError(
+                f"Failed to query Supabase Storage bucket '{self.bucket_name}': {_safe_storage_error_summary(exc)}"
+            ) from exc
 
     def download_bytes(self, object_name: str) -> bytes:
-        try:
-            data = self._get_bucket_api().download(object_name)
-            if not isinstance(data, (bytes, bytearray)):
-                raise BackupTransportError("Unexpected download payload type.")
-            return bytes(data)
-        except Exception as exc:
-            if _is_not_found_exception(exc):
-                raise BackupNotFoundError(f"Object '{object_name}' not found.") from exc
-            raise BackupTransportError(f"Download failed for '{object_name}': {type(exc).__name__}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                data = self._get_bucket_api().download(object_name)
+                if not isinstance(data, (bytes, bytearray)):
+                    raise BackupTransportError("Unexpected download payload type.")
+                return bytes(data)
+            except Exception as exc:
+                if _is_not_found_exception(exc):
+                    raise BackupNotFoundError(f"Object '{object_name}' not found.") from exc
+                last_exc = exc
+                if attempt < self.max_attempts and _is_transient_storage_error(exc):
+                    delay = self.retry_base_delay * (2 ** (attempt - 1))
+                    _LOG.warning(
+                        "[backup] Transient storage download error for '%s' (%s), retrying in %.1fs (%d/%d).",
+                        object_name,
+                        _safe_storage_error_summary(exc),
+                        delay,
+                        attempt,
+                        self.max_attempts,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                break
+        raise BackupTransportError(
+            f"Download failed for '{object_name}': {_safe_storage_error_summary(last_exc)}"
+        ) from last_exc
 
     def upload_bytes(self, object_name: str, data: bytes) -> None:
         file_options = {
             "content-type": "application/zip",
             "upsert": "true",
         }
-        try:
-            self._get_bucket_api().upload(
-                path=object_name,
-                file=bytes(data),
-                file_options=file_options,
-            )
-        except Exception as exc:
-            raise BackupTransportError(f"Upload failed for '{object_name}': {type(exc).__name__}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                self._get_bucket_api().upload(
+                    path=object_name,
+                    file=bytes(data),
+                    file_options=file_options,
+                )
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.max_attempts and _is_transient_storage_error(exc):
+                    delay = self.retry_base_delay * (2 ** (attempt - 1))
+                    _LOG.warning(
+                        "[backup] Transient storage upload error for '%s' (%s), retrying in %.1fs (%d/%d).",
+                        object_name,
+                        _safe_storage_error_summary(exc),
+                        delay,
+                        attempt,
+                        self.max_attempts,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                break
+        raise BackupTransportError(
+            f"Upload failed for '{object_name}': {_safe_storage_error_summary(last_exc)}"
+        ) from last_exc
 
 
 def derive_backup_fernet(master_vault_key: str) -> Fernet:
@@ -435,6 +541,19 @@ class BackupManager:
         if self._storage_adapter_override is not None:
             return True
         return bool(self._supabase_url() and self._service_role_key())
+
+    def _uploads_are_safe(self) -> bool:
+        verified_states = {
+            "FIRST_DEPLOY_CLEAN",
+            "RESTORED_LATEST",
+            "RESTORED_PREVIOUS_FALLBACK",
+            "LOCAL_STATE_NEWER_PRESERVED",
+        }
+        return (
+            self.status.restore_status in verified_states
+            and not self.status.restore_failed
+            and not self.status.uploads_blocked
+        )
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         self._loop = loop
@@ -928,8 +1047,11 @@ class BackupManager:
             storage = self._get_storage()
             if storage is None:
                 return False
-            if self.status.restore_failed or self.status.uploads_blocked:
-                _LOG.warning("[backup] Skipping '%s' backup: uploads are blocked due to earlier restore failure.", reason)
+            if not self._uploads_are_safe():
+                _LOG.warning(
+                    "[backup] Skipping '%s' backup: restore/integrity state is not verified (%s).",
+                    reason, self.status.restore_status,
+                )
                 return False
 
             _LOG.info("[backup] Starting backup (reason=%s)...", reason)
@@ -986,7 +1108,7 @@ class BackupManager:
 
     def schedule_debounced_backup(self, reason: str = "write_trigger") -> None:
         """Queue a non-blocking debounced async backup after config/vault persistence updates."""
-        if self._stopped or self.status.restore_failed or self.status.uploads_blocked or not self.is_configured():
+        if self._stopped or not self._uploads_are_safe() or not self.is_configured():
             return
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -1020,10 +1142,17 @@ class BackupManager:
             interval_seconds if interval_seconds is not None else self._periodic_interval_override
         )
         self.periodic_interval_seconds = effective_interval
-        _LOG.info(
-            "[backup] Periodic Supabase background backup enabled (every %s).",
-            format_interval_label(effective_interval),
-        )
+        uploads_permitted = self._uploads_are_safe()
+        if uploads_permitted:
+            _LOG.info(
+                "[backup] Periodic Supabase background backup enabled (every %s).",
+                format_interval_label(effective_interval),
+            )
+        else:
+            _LOG.warning(
+                "[backup] Periodic backup loop is idle (every %s); uploads remain blocked until backup state is verified.",
+                format_interval_label(effective_interval),
+            )
         while not self._stopped:
             next_ts = datetime.fromtimestamp(time.time() + effective_interval, tz=timezone.utc).isoformat()
             self.status.next_scheduled_backup_at = next_ts
@@ -1031,7 +1160,10 @@ class BackupManager:
                 await asyncio.sleep(effective_interval)
                 if self._stopped:
                     break
-                if self.is_configured() and not self.status.uploads_blocked:
+                if (
+                    self.is_configured()
+                    and self._uploads_are_safe()
+                ):
                     await asyncio.to_thread(
                         self.run_backup_now,
                         reason=f"periodic_{int(round(effective_interval))}s",
@@ -1049,7 +1181,7 @@ class BackupManager:
         with self._debounce_lock:
             if self._debounce_task is not None and not self._debounce_task.done():
                 self._debounce_task.cancel()
-        if not self.is_configured() or self.status.uploads_blocked or self.status.restore_failed:
+        if not self.is_configured() or not self._uploads_are_safe():
             return False
         try:
             return await asyncio.wait_for(
@@ -1069,6 +1201,7 @@ class BackupManager:
             "restore_status": self.status.restore_status,
             "restore_failed": self.status.restore_failed,
             "uploads_blocked": self.status.uploads_blocked,
+            "restore_verified": self._uploads_are_safe(),
             "last_restore_at": self.status.last_restore_at,
             "last_backup_at": self.status.last_backup_at,
             "last_error_category": self.status.last_error_category,

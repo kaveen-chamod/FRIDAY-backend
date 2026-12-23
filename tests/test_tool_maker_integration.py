@@ -391,8 +391,17 @@ class BuildAndRunAndMasterRulesTests(unittest.TestCase):
                 finally:
                     access_control.leave_request_context(tok_father)
 
-                # MASTER can add, update, list, disable, enable, and remove rules, while unsafe bypass rules fail
-                tok_master = access_control.enter_request_context("MASTER")
+                # Verify the gate first, then exercise rule validation with an isolated test credential.
+                phrase = "temporary-test-credential"
+                self.enterContext(patch.object(access_control,"verify_master_passphrase",
+                                               side_effect=lambda value: value == phrase))
+                unauthenticated = access_control.enter_request_context("MASTER")
+                try:
+                    denied = agent._dispatch_core_tool("manage_master_rule", {"action":"add"})
+                    self.assertIn("AWAITING_MASTER_AUTH",denied)
+                finally:
+                    access_control.leave_request_context(unauthenticated)
+                tok_master = access_control.enter_request_context("MASTER",phrase)
                 try:
                     unsafe = agent._dispatch_core_tool(
                         "manage_master_rule",
@@ -426,7 +435,7 @@ class BuildAndRunAndMasterRulesTests(unittest.TestCase):
 
                     # Verify injection in system prompt for MASTER
                     sys_master = agent._system_instruction()
-                    self.assertIn("[PERSISTENT MASTER DIRECTIVES — MANDATORY COMPLIANCE]", sys_master)
+                    self.assertIn("[PERSISTENT MASTER DIRECTIVES — FIRST PRIORITY, MANDATORY COMPLIANCE]", sys_master)
                     self.assertIn("Reply concisely in friendly spoken Sinhala", sys_master)
                     self.assertIn("Start morning briefings with top 3 urgent tasks.", sys_master)
 

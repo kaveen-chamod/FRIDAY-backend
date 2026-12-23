@@ -998,3 +998,13 @@ class NetworkLabApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             headers={"Authorization": f"Bearer {self.api_token}"},
         )
         self.assertEqual(len(vuln_resp.json()), 0)
+
+        # Verify GET /api/network-lab/tasks lists created tasks
+        tasks_list_resp = await self.client.get(
+            "/api/network-lab/tasks",
+            headers={"Authorization": f"Bearer {self.api_token}"},
+        )
+        self.assertEqual(tasks_list_resp.status_code, 200)
+        tasks_list = tasks_list_resp.json()
+        self.assertIsInstance(tasks_list, list)
+        self.assertTrue(any(t["task_id"] == task_id for t in tasks_list))

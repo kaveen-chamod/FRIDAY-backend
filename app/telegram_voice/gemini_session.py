@@ -1083,7 +1083,15 @@ class GeminiLiveSession:
             return []
 
         try:
+            verified, _ = self._is_verified_master_caller()
             declarations = self.agent._tool_declarations()
+            if verified and not any(getattr(d,"name",None)=="forex_report" for d in declarations):
+                tokens = access_control.enter_request_context("MASTER")
+                try:
+                    declarations = list(declarations) + [d for d in self.agent._tool_declarations()
+                                                        if getattr(d,"name",None)=="forex_report"]
+                finally:
+                    access_control.leave_request_context(tokens)
             if not declarations:
                 return []
 

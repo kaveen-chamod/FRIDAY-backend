@@ -6,6 +6,7 @@ termux_agent/config.json
 termux_agent/*.local.json
 !termux_agent/config.example.json
 config/api_keys.json
+config/friday.runtime.lock
 config/api_keys.json.tmp
 config/certs/
 config/whatsapp_web/

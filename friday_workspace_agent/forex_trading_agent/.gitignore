@@ -1,0 +1,7 @@
+mt5.local.json
+live_policy.local.json
+replay-private/
+*.replay.json
+.env.telegram*
+*.session*
+

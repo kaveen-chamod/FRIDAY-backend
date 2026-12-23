@@ -58,29 +58,8 @@ def hangup_voice_call(
     return "Sir, ending the voice call now. Goodbye." if role == "MASTER" else "Ending the voice call now. Goodbye."
 
 
-TOOL = {
-    "name": "hangup_voice_call",
-    "description": (
-        "Terminate or disconnect an ongoing Telegram voice call cleanly. "
-        "Use when the caller says goodbye, asks to hang up, end the call, disconnect, "
-        "or when the voice conversation is finished."
-    ),
-    "parameters": {
-        "type": "OBJECT",
-        "properties": {
-            "immediate": {
-                "type": "BOOLEAN",
-                "description": "If true, terminates the call immediately without waiting for goodbye audio. If false (default), allows final goodbye audio to finish playing.",
-            },
-            "reason": {
-                "type": "STRING",
-                "description": "Reason for ending the call (e.g. 'USER_REQUESTED', 'CONVERSATION_FINISHED', 'NORMAL_HANGUP').",
-            },
-            "target_user_id": {
-                "type": "INTEGER",
-                "description": "Optional numeric Telegram user ID to terminate. If omitted, targets the caller's active voice session.",
-            },
-        },
-    },
-    "handler": hangup_voice_call,
-}
+# Note: `hangup_voice_call` is registered as an authoritative reserved core tool
+# in `app/agent.py` (CORE_TOOLS) and `app/access_control.py`. Keeping `TOOL = None`
+# allows `core/action_loader.py` to skip this module as a shared helper without
+# triggering a reserved-tool name collision during action discovery.
+TOOL = None

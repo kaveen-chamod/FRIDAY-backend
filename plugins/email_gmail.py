@@ -30,8 +30,8 @@ def _unread_count() -> int:
     return len(resp.get("messages", []) or [])
 
 
-def _list_recent(query: str, max_results: int) -> list[dict]:
-    svc = _svc()
+def _list_recent(query: str, max_results: int, *, interactive=True) -> list[dict]:
+    svc = _svc() if interactive else get_service("gmail","v1",interactive=False)
     resp = svc.users().messages().list(
         userId="me", q=query or "", maxResults=max_results
     ).execute()

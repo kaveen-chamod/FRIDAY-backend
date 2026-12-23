@@ -145,6 +145,8 @@ def role_for_tool(name: str, *, mother_home_access: bool = True) -> bool:
     role = current_role()
     if role == "MASTER":
         return True
+    if name == "forex_report":
+        return is_verified_telegram_owner()
     if name in _OWNER_TELEGRAM_ADMIN_TOOLS:
         return is_verified_telegram_owner()
     if role in {"BROTHER", "SISTER"}:

@@ -417,6 +417,35 @@ class TaskStore:
             prefer=prefer,
         )
 
+    def _queue_remote_write(
+        self,
+        table: str,
+        payload: dict[str, Any],
+        *,
+        endpoint: str | None = None,
+        method: str = "POST",
+        prefer: str = "",
+    ) -> bool:
+        if not self.has_supabase:
+            return False
+        try:
+            from memory.persistence import get_persistence_store
+            queued = get_persistence_store().queue_supabase_write(
+                table, payload, endpoint=endpoint, method=method, prefer=prefer
+            )
+            if not queued:
+                _LOG.error(
+                    "Could not queue %s synchronization; local task state remains authoritative.",
+                    table,
+                )
+            return queued
+        except Exception as exc:
+            _LOG.error(
+                "Could not queue %s synchronization (%s); local task state remains authoritative.",
+                table, type(exc).__name__,
+            )
+            return False
+
     def _get_connection(self) -> sqlite3.Connection:
         if self.db_path == ":memory:":
             if self._mem_conn is None:
@@ -525,38 +554,6 @@ class TaskStore:
         }
 
         remote_persisted = False
-        # 1. Attempt Supabase insert if credentials are provided (send only remote schema fields)
-        if self.has_supabase:
-            try:
-                remote_record = {
-                    "task_id": record["task_id"],
-                    "trigger_time": record["trigger_time"],
-                    "task_description": record["task_description"],
-                    "is_completed": record["is_completed"],
-                    "repeat_interval": record["repeat_interval"],
-                    "created_at": record["created_at"],
-                }
-                url = f"{self.supabase_url}/rest/v1/tasks_db"
-                headers = self.get_headers(include_content_type=True, prefer="return=representation")
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps([remote_record]).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                status, _ = execute_supabase_request(req, timeout=5.0)
-                if status in (200, 201):
-                    remote_persisted = True
-            except Exception as exc:
-                self.last_error = exc
-                self.last_error_details = parse_supabase_error_details(exc)
-                _LOG.warning(
-                    "%s; using SQLite fallback: %s",
-                    format_supabase_error_log("add_task", "tasks_db", exc),
-                    exc,
-                )
-
-        # 2. Local SQLite mirror/fallback
         conn = self._get_connection()
         with conn:
             conn.execute(
@@ -576,6 +573,19 @@ class TaskStore:
                     record.get("delivery_count", 0),
                 ),
             )
+        remote_queued = self._queue_remote_write(
+            "tasks_db",
+            {
+                "task_id": record["task_id"],
+                "trigger_time": record["trigger_time"],
+                "task_description": record["task_description"],
+                "is_completed": record["is_completed"],
+                "repeat_interval": record["repeat_interval"],
+                "created_at": record["created_at"],
+            },
+            prefer="resolution=merge-duplicates",
+        )
+        record["_remote_queued"] = remote_queued
         record["_remote_persisted"] = remote_persisted
         return record
 
@@ -683,57 +693,91 @@ class TaskStore:
                     "Task %s delivery failed; scheduled retry attempt %d in %ds (trigger_time=%s).",
                     task_id, new_count, backoff_seconds, next_trigger_iso,
                 )
-                if self.has_supabase:
-                    try:
-                        encoded_id = urllib.parse.quote(str(task_id))
-                        url = f"{self.supabase_url}/rest/v1/tasks_db?task_id=eq.{encoded_id}"
-                        headers = self.get_headers(include_content_type=True)
-                        req = urllib.request.Request(
-                            url,
-                            data=json.dumps({"trigger_time": next_trigger_iso}).encode("utf-8"),
-                            headers=headers,
-                            method="PATCH",
-                        )
-                        from memory.persistence import execute_supabase_request
-                        execute_supabase_request(req, timeout=5.0)
-                    except Exception as exc:
-                        _LOG.debug("Supabase retry sync deferred: %s", exc)
+                encoded_id = urllib.parse.quote(str(task_id))
+                self._queue_remote_write(
+                    "tasks_db",
+                    {"trigger_time": next_trigger_iso},
+                    endpoint=f"tasks_db?task_id=eq.{encoded_id}",
+                    method="PATCH",
+                )
 
                 return True
 
-    def get_due_tasks(self, now_iso: str | None = None) -> list[dict[str, Any]]:
-        """Retrieve tasks where trigger_time <= now and is_completed == False."""
+    def sync_tasks_from_supabase(self, page_size: int = 200, max_pages: int = 5) -> int:
+        """Perform bounded startup hydration; runtime polling remains local-only."""
+        if not self.has_supabase:
+            return 0
         from memory.persistence import (
             execute_supabase_request,
-            format_supabase_error_log,
+            log_supabase_fallback_warning,
             parse_supabase_error_details,
         )
 
-        if now_iso is None:
-            now_iso = datetime.now(timezone.utc).isoformat()
-
-        encoded_now = urllib.parse.quote(now_iso)
-
-        if self.has_supabase:
+        page_size = max(1, min(int(page_size), 500))
+        max_pages = max(1, min(int(max_pages), 10))
+        synced = 0
+        for page in range(max_pages):
+            start = page * page_size
+            end = start + page_size - 1
+            url = (
+                f"{self.supabase_url}/rest/v1/tasks_db"
+                f"?select=task_id,trigger_time,task_description,is_completed,repeat_interval,created_at"
+                f"&order=trigger_time.asc&limit={page_size}"
+            )
+            headers = self.get_headers()
+            headers["Range-Unit"] = "items"
+            headers["Range"] = f"{start}-{end}"
+            req = urllib.request.Request(url, headers=headers, method="GET")
             try:
-                url = (
-                    f"{self.supabase_url}/rest/v1/tasks_db"
-                    f"?is_completed=eq.false&trigger_time=lte.{encoded_now}&order=trigger_time.asc&select=*"
-                )
-                headers = self.get_headers()
-                req = urllib.request.Request(url, headers=headers, method="GET")
-                status, body = execute_supabase_request(req, timeout=5.0)
-                if status == 200:
-                    raw = body.decode("utf-8")
-                    return json.loads(raw)
+                status, body = execute_supabase_request(req, timeout=2.5, max_retries=0)
+                if status != 200:
+                    break
+                rows = json.loads(body.decode("utf-8"))
+                if not isinstance(rows, list):
+                    raise ValueError("Unexpected tasks_db response.")
             except Exception as exc:
                 self.last_error = exc
                 self.last_error_details = parse_supabase_error_details(exc)
-                _LOG.warning(
-                    "%s; using SQLite fallback: %s",
-                    format_supabase_error_log("get_due_tasks", "tasks_db", exc),
+                log_supabase_fallback_warning(
+                    _LOG,
+                    "startup_sync",
+                    "tasks_db",
                     exc,
+                    fallback_note="continuing with SQLite",
                 )
+                break
+
+            conn = self._get_connection()
+            with conn:
+                for row in rows:
+                    if not isinstance(row, dict) or not row.get("task_id"):
+                        continue
+                    cursor = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO tasks_db
+                            (task_id, trigger_time, task_description, is_completed,
+                             repeat_interval, created_at, status, last_dispatched_at, delivery_count)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0)
+                        """,
+                        (
+                            str(row["task_id"]),
+                            str(row.get("trigger_time") or ""),
+                            str(row.get("task_description") or ""),
+                            int(bool(row.get("is_completed", False))),
+                            row.get("repeat_interval"),
+                            str(row.get("created_at") or datetime.now(timezone.utc).isoformat()),
+                            "completed" if row.get("is_completed") else "pending",
+                        ),
+                    )
+                    synced += max(0, cursor.rowcount)
+            if len(rows) < page_size:
+                break
+        return synced
+
+    def get_due_tasks(self, now_iso: str | None = None) -> list[dict[str, Any]]:
+        """Retrieve tasks where trigger_time <= now and is_completed == False."""
+        if now_iso is None:
+            now_iso = datetime.now(timezone.utc).isoformat()
 
         # SQLite query fallback
         results: list[dict[str, Any]] = []
@@ -761,33 +805,7 @@ class TaskStore:
 
     def mark_completed(self, task_id: str) -> bool:
         """Mark a task as completed."""
-        from memory.persistence import (
-            execute_supabase_request,
-            format_supabase_error_log,
-            parse_supabase_error_details,
-        )
-
         encoded_id = urllib.parse.quote(str(task_id))
-        if self.has_supabase:
-            try:
-                url = f"{self.supabase_url}/rest/v1/tasks_db?task_id=eq.{encoded_id}"
-                headers = self.get_headers(include_content_type=True)
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps({"is_completed": True}).encode("utf-8"),
-                    headers=headers,
-                    method="PATCH",
-                )
-                execute_supabase_request(req, timeout=5.0)
-            except Exception as exc:
-                self.last_error = exc
-                self.last_error_details = parse_supabase_error_details(exc)
-                _LOG.warning(
-                    "%s; updating local SQLite: %s",
-                    format_supabase_error_log("mark_completed", "tasks_db", exc),
-                    exc,
-                )
-
         conn = self._get_connection()
         with conn:
             cursor = conn.execute(
@@ -798,40 +816,18 @@ class TaskStore:
                 """,
                 (task_id,),
             )
-            return cursor.rowcount > 0
+        if cursor.rowcount > 0:
+            self._queue_remote_write(
+                "tasks_db",
+                {"is_completed": True},
+                endpoint=f"tasks_db?task_id=eq.{encoded_id}",
+                method="PATCH",
+            )
+        return cursor.rowcount > 0
 
     def reschedule_task(self, task_id: str, next_trigger_time: str) -> bool:
         """Update trigger_time and reset is_completed for recurring tasks."""
-        from memory.persistence import (
-            execute_supabase_request,
-            format_supabase_error_log,
-            parse_supabase_error_details,
-        )
-
         encoded_id = urllib.parse.quote(str(task_id))
-        if self.has_supabase:
-            try:
-                url = f"{self.supabase_url}/rest/v1/tasks_db?task_id=eq.{encoded_id}"
-                headers = self.get_headers(include_content_type=True)
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps({
-                        "trigger_time": next_trigger_time,
-                        "is_completed": False,
-                    }).encode("utf-8"),
-                    headers=headers,
-                    method="PATCH",
-                )
-                execute_supabase_request(req, timeout=5.0)
-            except Exception as exc:
-                self.last_error = exc
-                self.last_error_details = parse_supabase_error_details(exc)
-                _LOG.warning(
-                    "%s; updating local SQLite: %s",
-                    format_supabase_error_log("reschedule_task", "tasks_db", exc),
-                    exc,
-                )
-
         conn = self._get_connection()
         with conn:
             cursor = conn.execute(
@@ -842,7 +838,14 @@ class TaskStore:
                 """,
                 (next_trigger_time, task_id),
             )
-            return cursor.rowcount > 0
+        if cursor.rowcount > 0:
+            self._queue_remote_write(
+                "tasks_db",
+                {"trigger_time": next_trigger_time, "is_completed": False},
+                endpoint=f"tasks_db?task_id=eq.{encoded_id}",
+                method="PATCH",
+            )
+        return cursor.rowcount > 0
 
     def list_tasks(self, include_completed: bool = False) -> list[dict[str, Any]]:
         """List tasks ordered by trigger time."""
@@ -869,32 +872,18 @@ class TaskStore:
 
     def delete_task(self, task_id: str) -> bool:
         """Delete a task by task_id in Supabase and local SQLite."""
-        from memory.persistence import (
-            execute_supabase_request,
-            format_supabase_error_log,
-            parse_supabase_error_details,
-        )
-
         encoded_id = urllib.parse.quote(str(task_id))
-        if self.has_supabase:
-            try:
-                url = f"{self.supabase_url}/rest/v1/tasks_db?task_id=eq.{encoded_id}"
-                headers = self.get_headers()
-                req = urllib.request.Request(url, headers=headers, method="DELETE")
-                execute_supabase_request(req, timeout=5.0)
-            except Exception as exc:
-                self.last_error = exc
-                self.last_error_details = parse_supabase_error_details(exc)
-                _LOG.warning(
-                    "%s; deleting from local SQLite: %s",
-                    format_supabase_error_log("delete_task", "tasks_db", exc),
-                    exc,
-                )
-
         conn = self._get_connection()
         with conn:
             cursor = conn.execute("DELETE FROM tasks_db WHERE task_id = ?;", (task_id,))
-            return cursor.rowcount > 0
+        if cursor.rowcount > 0:
+            self._queue_remote_write(
+                "tasks_db",
+                {},
+                endpoint=f"tasks_db?task_id=eq.{encoded_id}",
+                method="DELETE",
+            )
+        return cursor.rowcount > 0
 
     # --- Confirmed Scheduled Outbound Voice Calls ---
 
@@ -1239,10 +1228,20 @@ class SchedulerService:
             return
         self._running = True
         try:
+            synced = await asyncio.to_thread(self.store.sync_tasks_from_supabase)
+            if synced:
+                _LOG.info("Hydrated %d scheduled tasks from Supabase into SQLite.", synced)
+        except Exception as exc:
+            _LOG.warning(
+                "Startup task synchronization failed (%s); continuing with SQLite.",
+                type(exc).__name__,
+            )
+        try:
             self.store.recover_stale_leases()
         except Exception as exc:
             _LOG.warning("Could not recover stale task leases on startup: %s", exc)
-        self._loop_task = asyncio.create_task(self._run_loop(), name="friday-scheduler-loop")
+        from app.runtime_support import supervise
+        self._loop_task = asyncio.create_task(supervise(self, self._run_loop), name="friday-scheduler-loop")
         _LOG.info("Proactive Scheduler loop started with interval=%.1fs", self.poll_interval)
 
     async def stop(self) -> None:
@@ -1274,6 +1273,13 @@ class SchedulerService:
     async def check_due_tasks(self) -> list[dict[str, Any]]:
         """Query tasks_db for due tasks and dispatch proactive talk-back notifications."""
         now_iso = datetime.now(timezone.utc).isoformat()
+        from app.runtime_support import run_step
+        dispatched = await run_step(self, "reminders", self._due_reminders, now_iso=now_iso)
+        await run_step(self, "scheduled_calls", self.check_due_scheduled_calls, now_iso=now_iso)
+        await run_step(self, "automations", self.check_due_automated_tasks, now_iso=now_iso)
+        return dispatched or []
+
+    async def _due_reminders(self, now_iso):
         due_tasks = self.store.get_due_tasks(now_iso)
 
         current_time = time.time()
@@ -1319,8 +1325,6 @@ class SchedulerService:
                 _LOG.warning("Reminder delivery failed or was cancelled for task %s; recording failure.", task_id)
                 self.store.record_delivery_failure(task_id, task.get("trigger_time"))
 
-        await self.check_due_scheduled_calls(now_iso=now_iso)
-        await self.check_due_automated_tasks(now_iso=now_iso)
         return dispatched
 
     async def check_due_scheduled_calls(self, now_iso: str | None = None) -> list[dict[str, Any]]:

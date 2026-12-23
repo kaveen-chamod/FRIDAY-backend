@@ -259,6 +259,23 @@ class SchedulerApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(del_resp.status_code, 200)
         self.assertEqual(del_resp.json()["status"], "deleted")
 
+    async def test_scheduler_calls_and_automated_tasks_api_endpoints(self):
+        # 1. List scheduled calls & automated tasks (initially empty or existing)
+        calls_resp = await self.client.get("/api/scheduler/scheduled-calls")
+        self.assertEqual(calls_resp.status_code, 200)
+        self.assertIsInstance(calls_resp.json(), list)
+
+        auto_resp = await self.client.get("/api/scheduler/automated-tasks")
+        self.assertEqual(auto_resp.status_code, 200)
+        self.assertIsInstance(auto_resp.json(), list)
+
+        # 2. Missing IDs return 404 on cancel
+        del_call = await self.client.delete("/api/scheduler/scheduled-calls/nonexistent-id")
+        self.assertEqual(del_call.status_code, 404)
+
+        del_auto = await self.client.delete("/api/scheduler/automated-tasks/nonexistent-id")
+        self.assertEqual(del_auto.status_code, 404)
+
 
 class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
     def setUp(self):
@@ -277,7 +294,7 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
             fp=io.BytesIO(body_bytes),
         )
 
-    def test_successful_due_task_retrieval_and_timestamp_encoding(self):
+    def test_startup_hydration_is_paged_and_runtime_due_checks_are_local(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
             store = TaskStore(db_path=":memory:")
             store.supabase_url = "https://test-project.supabase.co"
@@ -302,20 +319,45 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
                     mock_resp.__exit__ = Mock(return_value=False)
                     mock_urlopen.return_value = mock_resp
 
-                    tasks = store.get_due_tasks(test_now_iso)
+                    synced = store.sync_tasks_from_supabase(page_size=10, max_pages=1)
 
+                    self.assertEqual(synced, 1)
+                    tasks = store.get_due_tasks(test_now_iso)
                     self.assertEqual(len(tasks), 1)
                     self.assertEqual(tasks[0]["task_id"], "task_due_01")
                     self.assertIsNone(store.last_error)
 
-                    # Check that urlopen was called with URL-encoded now_iso (+ encoded as %2B)
+                    # The bounded startup request replaces per-poll remote reads.
                     call_req = mock_urlopen.call_args[0][0]
-                    self.assertIn("trigger_time=lte.2026-11-07T12%3A00%3A00%2B00%3A00", call_req.full_url)
                     self.assertIn("order=trigger_time.asc", call_req.full_url)
+                    self.assertEqual(call_req.get_header("Range"), "0-9")
+                    self.assertEqual(mock_urlopen.call_count, 1)
+
+    def test_due_task_polling_uses_sqlite_without_supabase_requests(self):
+        with patch.dict(os.environ, self.mock_env, clear=True):
+            store = TaskStore(db_path=":memory:")
+            due_time = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+            conn = store._get_connection()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO tasks_db
+                        (task_id, trigger_time, task_description, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    ("local_due", due_time, "local task", due_time),
+                )
+            with patch.object(TaskStore, "has_supabase", True), \
+                 patch("urllib.request.urlopen") as mock_urlopen:
+                tasks = store.get_due_tasks()
+                self.assertEqual([task["task_id"] for task in tasks], ["local_due"])
+                mock_urlopen.assert_not_called()
 
     def test_http_400_with_pgrst100_error_parsed_and_logged(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
             store = TaskStore(db_path=":memory:")
+            store.supabase_url = "https://test-project.supabase.co"
+            store.supabase_key = "sb_secret_test_suite_key_12345"
             with patch.object(TaskStore, "has_supabase", True):
                 http_err = self._make_http_error(400, {
                     "code": "PGRST100",
@@ -325,8 +367,8 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
                 })
                 with patch("urllib.request.urlopen", side_effect=http_err):
                     with self.assertLogs("friday.scheduler", level="WARNING") as cm:
-                        tasks = store.get_due_tasks()
-                        self.assertIsInstance(tasks, list)
+                        synced = store.sync_tasks_from_supabase()
+                        self.assertEqual(synced, 0)
 
                     self.assertIsNotNone(store.last_error)
                     self.assertEqual(store.last_error_details["code"], "PGRST100")
@@ -337,11 +379,13 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
                     self.assertIn("PGRST100", log_text)
                     self.assertIn("HTTP 400", log_text)
                     self.assertIn("failed to parse filter", log_text)
-                    self.assertIn("using SQLite fallback", log_text)
+                    self.assertIn("continuing with SQLite", log_text)
 
     def test_http_400_with_postgres_undefined_column_error(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
             store = TaskStore(db_path=":memory:")
+            store.supabase_url = "https://test-project.supabase.co"
+            store.supabase_key = "sb_secret_test_suite_key_12345"
             with patch.object(TaskStore, "has_supabase", True):
                 http_err = self._make_http_error(400, {
                     "code": "42703",
@@ -350,7 +394,7 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
                     "hint": "Perhaps you meant to reference column tasks_db.task_id",
                 })
                 with patch("urllib.request.urlopen", side_effect=http_err):
-                    store.get_due_tasks()
+                    store.sync_tasks_from_supabase()
 
                 self.assertEqual(store.last_error_details["code"], "42703")
                 self.assertIn("tasks_db.missing_col does not exist", store.last_error_details["message"])
@@ -359,39 +403,43 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
     def test_http_401_and_403_never_retried(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
             store = TaskStore(db_path=":memory:")
+            store.supabase_url = "https://test-project.supabase.co"
+            store.supabase_key = "sb_secret_test_suite_key_12345"
             with patch.object(TaskStore, "has_supabase", True):
                 http_err_401 = self._make_http_error(401, {
                     "code": "PGRST301",
                     "message": "JWT expired or secret key invalid",
                 })
                 with patch("urllib.request.urlopen", side_effect=http_err_401) as mock_urlopen:
-                    store.get_due_tasks()
+                    store.sync_tasks_from_supabase()
                     self.assertEqual(mock_urlopen.call_count, 1)
                     self.assertEqual(store.last_error_details["status"], 401)
 
     def test_network_timeout_bounded_retry_and_fallback(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
             store = TaskStore(db_path=":memory:")
+            store.supabase_url = "https://test-project.supabase.co"
+            store.supabase_key = "sb_secret_test_suite_key_12345"
             with patch.object(TaskStore, "has_supabase", True):
                 with patch("urllib.request.urlopen", side_effect=TimeoutError("Connection timed out")) as mock_urlopen:
-                    with patch("time.sleep"):
-                        store.get_due_tasks()
-                        self.assertEqual(mock_urlopen.call_count, 2)
-                        self.assertIsInstance(store.last_error, TimeoutError)
+                    store.sync_tasks_from_supabase()
+                    self.assertEqual(mock_urlopen.call_count, 1)
+                    self.assertIsInstance(store.last_error, TimeoutError)
 
     def test_http_500_transient_error_bounded_retry_and_fallback(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
             store = TaskStore(db_path=":memory:")
+            store.supabase_url = "https://test-project.supabase.co"
+            store.supabase_key = "sb_secret_test_suite_key_12345"
             with patch.object(TaskStore, "has_supabase", True):
                 http_err_500 = self._make_http_error(500, {
                     "code": "XX000",
                     "message": "Internal server error",
                 })
                 with patch("urllib.request.urlopen", side_effect=http_err_500) as mock_urlopen:
-                    with patch("time.sleep"):
-                        store.get_due_tasks()
-                        self.assertEqual(mock_urlopen.call_count, 2)
-                        self.assertEqual(store.last_error_details["status"], 500)
+                    store.sync_tasks_from_supabase()
+                    self.assertEqual(mock_urlopen.call_count, 1)
+                    self.assertEqual(store.last_error_details["status"], 500)
 
     def test_sqlite_fallback_and_no_duplicate_task_execution(self):
         with patch.dict(os.environ, self.mock_env, clear=True):
@@ -407,13 +455,18 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
                         self.assertEqual(len(due), 1)
                         self.assertEqual(due[0]["task_id"], t["task_id"])
 
-                        store.mark_completed(t["task_id"])
+                        with patch.object(store, "_queue_remote_write"):
+                            store.mark_completed(t["task_id"])
 
                         due_again = store.get_due_tasks(datetime.now(timezone.utc).isoformat())
                         self.assertEqual(len(due_again), 0)
 
     def test_secret_redaction_in_diagnostics(self):
-        from memory.persistence import format_supabase_error_log
+        import logging
+        from memory.persistence import (
+            format_supabase_error_log,
+            log_supabase_fallback_warning,
+        )
         secret = "sb_secret_super_secret_value_xyz"
         http_err = urllib.error.HTTPError(
             url=f"https://test.supabase.co/rest/v1/tasks_db?apikey={secret}",
@@ -427,6 +480,21 @@ class TaskStoreSupabaseDiagnosticsAndReliabilityTests(unittest.TestCase):
         self.assertNotIn("Bearer", log_msg)
         self.assertIn("22007", log_msg)
         self.assertIn("invalid date format", log_msg)
+
+        network_err = RuntimeError(
+            f"GET https://test.supabase.co/rest/v1/tools?apikey={secret} "
+            f"Authorization: Bearer {secret}"
+        )
+        network_log = format_supabase_error_log("load_tools", "tools", network_err)
+        self.assertNotIn(secret, network_log)
+        with self.assertLogs("friday.test.persistence", level="WARNING") as captured:
+            log_supabase_fallback_warning(
+                logging.getLogger("friday.test.persistence"),
+                "load_tools",
+                "tools",
+                network_err,
+            )
+        self.assertNotIn(secret, "\n".join(captured.output))
 
 
 if __name__ == "__main__":

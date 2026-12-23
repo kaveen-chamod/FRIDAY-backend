@@ -1182,7 +1182,7 @@ class CapabilityEngine:
             try:
                 from memory.persistence import get_persistence_store
                 store = get_persistence_store()
-                tools = store.load_tools()
+                tools = store.load_tools(use_local_cache=True)
                 for tool in tools:
                     t_name = tool.get("name")
                     if not t_name:

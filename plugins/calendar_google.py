@@ -49,12 +49,13 @@ def list_events_for_date(
     target_date: _dt.date,
     max_results: int = 20,
     timezone_name: str = _DEFAULT_TZ_NAME,
+    *, interactive=True,
 ) -> list[dict]:
     """List Google Calendar events covering a specific local date in timezone_name."""
     tz = ZoneInfo(timezone_name)
     start_dt = _dt.datetime.combine(target_date, _dt.time.min, tzinfo=tz)
     end_dt = start_dt + _dt.timedelta(days=1)
-    svc = _svc()
+    svc = _svc() if interactive else get_service("calendar","v3",interactive=False)
     resp = svc.events().list(
         calendarId="primary",
         timeMin=start_dt.isoformat(),

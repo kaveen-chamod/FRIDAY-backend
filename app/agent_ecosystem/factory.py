@@ -131,8 +131,11 @@ class UniversalAgentFactory:
         final_purpose = str(purpose or ov.get("purpose") or description).strip()
         instructions = str(ov.get("instructions") or tpl["instructions"]).strip()
         allowed_tools = self._sanitize_tools(ov.get("allowed_tools") if "allowed_tools" in ov else tpl["allowed_tools"])
-        allowed_skills = [str(s).strip() for s in (ov.get("allowed_skills") or tpl["allowed_skills"]) if str(s).strip()]
+        allowed_skills = [str(s).strip() for s in ov.get("allowed_skills", tpl["allowed_skills"]) if str(s).strip()]
         restricted_actions = [str(r).strip() for r in (ov.get("restricted_actions") or tpl["restricted_actions"]) if str(r).strip()]
+        restricted_actions = list(dict.fromkeys([*tpl["restricted_actions"], *restricted_actions]))
+        if not set(allowed_skills).issubset(tpl["allowed_skills"]):
+            raise AgentFactoryError("Choose skills belonging to this template.")
         # Never allow an allowed tool that is explicitly restricted
         allowed_tools = [t for t in allowed_tools if t not in set(restricted_actions)]
 
@@ -195,6 +198,10 @@ class UniversalAgentFactory:
         low = clean.lower()
         matched_tpl = "research"
         keyword_map = [
+            (("පර්යේෂණ", "සොයා බල", "research", "top sources"), "research"),
+            (("කේත", "දෝෂ", "code review", "bug report", "python"), "software_developer"),
+            (("විද්‍යුත් තැපැල්", "ඊමේල්", "email"), "email_management"),
+            (("පාරිභෝගික", "customer support"), "customer_support"),
             (("lms", "course", "lesson", "quiz", "assignment"), "lms_management"),
             (("sis", "student", "attendance", "grade", "exam"), "sis_management"),
             (("ecommerce", "shop", "product", "order", "stock"), "ecommerce"),
@@ -210,7 +217,7 @@ class UniversalAgentFactory:
             (("it support", "disk", "maintenance", "system health"), "it_support"),
         ]
         for keys, tpl_id in keyword_map:
-            if any(k in low for k in keys):
+            if any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", low) for k in keys):
                 matched_tpl = tpl_id
                 break
 
@@ -292,14 +299,39 @@ class UniversalAgentFactory:
             "follow_up_questions": plan.get("questions", []),
         }
 
-    def approve_and_deploy(self, agent_id: str, tenant_id: str = "master_default", approved_by: str = "MASTER") -> dict[str, Any]:
+    def check_configuration(self, rec):
+        cfg = rec.get("config") or {}
+        template = get_template(rec["template_id"])
+        if not template:
+            raise AgentFactoryError("Unknown agent template.")
+        self._validate_agent_spec(rec["name"], cfg.get("instructions"), cfg.get("restricted_actions", []))
+        tools = cfg.get("allowed_tools", [])
+        skills = cfg.get("allowed_skills", [])
+        restricted = set(cfg.get("restricted_actions", []))
+        if (self._sanitize_tools(tools) != tools or restricted.intersection(tools)
+                or not set(skills).issubset(template["allowed_skills"])
+                or not set(template["restricted_actions"]).issubset(restricted)
+                or cfg.get("approval_policy") not in {"ALL_WRITES","HIGH_RISK_ONLY"}):
+            raise AgentFactoryError("Invalid agent permissions. Review tools, skills and restrictions.")
+        return {"template":rec["template_id"], "version":rec["version"], "tools":tools,
+                "skills":skills, "policy":cfg["approval_policy"], "restrictions":sorted(restricted)}
+
+    def approve_and_deploy(self, agent_id: str, tenant_id: str = "master_default", approved_by: str = "MASTER",
+                           expected_version: int | None = None) -> dict[str, Any]:
         """Approve a staged agent (AWAITING_APPROVAL / DRAFT / DISABLED) and transition to ACTIVE."""
         rec = self.store.get_agent_record(agent_id, tenant_id=tenant_id)
         if not rec:
             raise AgentFactoryError(f"Agent '{agent_id}' not found in tenant '{tenant_id}'.")
+        if rec["status"] not in {"DRAFT", "AWAITING_APPROVAL", "DISABLED"}:
+            raise AgentFactoryError("Only a staged or disabled agent may be approved.")
         cfg = rec.get("config") or {}
+        self.check_configuration(rec)
         self._validate_agent_spec(rec["name"], cfg.get("instructions", ""), cfg.get("restricted_actions", []))
-        updated = self.store.update_agent_status(agent_id, "ACTIVE", tenant_id=tenant_id)
+        if expected_version is not None and expected_version != rec["version"]:
+            raise AgentFactoryError("Agent changed. Review this version before activation.")
+        updated = self.store.transition_agent(rec, "ACTIVE")
+        if not updated:
+            raise AgentFactoryError("Agent changed during approval.")
         self.store.log_agent_activity(
             agent_id=agent_id,
             tenant_id=tenant_id,
@@ -322,10 +354,16 @@ class UniversalAgentFactory:
         rec = self.store.get_agent_record(agent_id, tenant_id=tenant_id)
         if not rec:
             raise AgentFactoryError(f"Agent '{agent_id}' not found.")
-        if act == "resume" and rec["status"] not in {"PAUSED", "DISABLED"}:
+        if rec["status"] == "ARCHIVED" or (act == "pause" and rec["status"] != "ACTIVE"):
+            raise AgentFactoryError("Invalid lifecycle transition.")
+        if act == "resume" and rec["status"] != "PAUSED":
             raise AgentFactoryError(f"Cannot resume agent from status '{rec['status']}'; approval may be required.")
+        if act == "resume":
+            self.check_configuration(rec)
         new_status = target_map[act]
-        updated = self.store.update_agent_status(agent_id, new_status, tenant_id=tenant_id)
+        updated = self.store.transition_agent(rec, new_status)
+        if not updated:
+            raise AgentFactoryError("Agent changed during transition.")
         self.store.log_agent_activity(
             agent_id=agent_id,
             tenant_id=tenant_id,
@@ -346,6 +384,8 @@ class UniversalAgentFactory:
         rec = self.store.get_agent_record(agent_id, tenant_id=tenant_id)
         if not rec:
             raise AgentFactoryError(f"Agent '{agent_id}' not found.")
+        if rec["status"] == "ARCHIVED":
+            raise AgentFactoryError("Archived agent cannot change.")
         cfg = dict(rec.get("config") or {})
         for key in ("instructions", "responsibilities", "allowed_skills", "restricted_actions", "connected_channels", "approval_policy", "schedule", "reporting_preferences"):
             if key in updates and updates[key] is not None:
@@ -358,6 +398,7 @@ class UniversalAgentFactory:
         new_name = str(updates.get("name") or rec["name"]).strip()
         self._validate_agent_spec(new_name, cfg.get("instructions", ""), list(restricted))
         new_ver = int(rec.get("version") or 1) + 1
+        self.check_configuration({**rec, "config":cfg})
         updated = self.store.create_or_update_agent_record(
             agent_id=agent_id,
             tenant_id=tenant_id,
@@ -366,7 +407,7 @@ class UniversalAgentFactory:
             description=str(updates.get("description") or rec["description"]),
             purpose=str(updates.get("purpose") or rec["purpose"]),
             template_id=rec["template_id"],
-            status=rec["status"],
+            status="AWAITING_APPROVAL",
             version=new_ver,
             config=cfg,
             created_by=updated_by,
@@ -386,7 +427,10 @@ class UniversalAgentFactory:
         ver_row = self.store.get_agent_version(agent_id, target_version, tenant_id=tenant_id)
         if not rec or not ver_row:
             raise AgentFactoryError(f"Version v{target_version} not found for agent '{agent_id}'.")
+        if rec["status"] == "ARCHIVED":
+            raise AgentFactoryError("Archived agent cannot be restored.")
         old_cfg = json.loads(ver_row["config_json"])
+        self.check_configuration({**rec, "config":old_cfg})
         new_ver = int(rec.get("version") or 1) + 1
         restored = self.store.create_or_update_agent_record(
             agent_id=agent_id,
@@ -396,7 +440,7 @@ class UniversalAgentFactory:
             description=rec["description"],
             purpose=rec["purpose"],
             template_id=rec["template_id"],
-            status=rec["status"],
+            status="AWAITING_APPROVAL",
             version=new_ver,
             config=old_cfg,
             created_by="MASTER",

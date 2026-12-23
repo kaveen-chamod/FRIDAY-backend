@@ -7,10 +7,12 @@ Configure these server-side environment variables (**never commit to GitHub**):
 SUPABASE_URL=https://your-project-ref.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your-service-role-secret-key
 SUPABASE_BACKUP_BUCKET=jarvis-backups
+SUPABASE_BACKUP_REQUEST_TIMEOUT_SECONDS=5
 MASTER_VAULT_KEY=your-high-entropy-secret-backup-key
 ```
 
 > **Note:** `MASTER_VAULT_KEY` derives the AES-128-CBC + HMAC-SHA256 Fernet backup encryption key using PBKDF2-HMAC-SHA256 (`390,000` iterations). Keep an offline copy in your password manager — losing `MASTER_VAULT_KEY` makes cloud backups permanently unreadable.
+> `SUPABASE_BACKUP_REQUEST_TIMEOUT_SECONDS` is optional (default 5, maximum 30). TLS certificate verification remains enabled.
 
 ## 2. Private Supabase Storage Bucket Setup
 1. Open your Supabase Dashboard → **Storage** → **New bucket**.
@@ -20,8 +22,9 @@ MASTER_VAULT_KEY=your-high-entropy-secret-backup-key
 
 ## 3. Startup Verification
 After deploying on Render:
-1. Check `GET /health` → verify `"status": "ok"` and `"backup"` diagnostics (`restore_status`, `last_restore_at`, `uploads_blocked: false`).
-2. Inspect server logs for `[backup]` startup lines (`FIRST_DEPLOY_CLEAN` on initial boot, `RESTORED_LATEST` on subsequent restarts).
+1. Check `GET /health` → verify `"status": "ok"` and `"backup"` diagnostics (`restore_status`, `restore_verified: true`, `last_restore_at`, `uploads_blocked: false`).
+2. Check `"supabase_sync"` for pending or failed local outbox writes; those operations remain stored in SQLite if cloud sync is unavailable.
+3. Inspect server logs for `[backup]` startup lines (`FIRST_DEPLOY_CLEAN` on initial boot, `RESTORED_LATEST` on subsequent restarts).
 
 ## 4. Recovery Procedures
 

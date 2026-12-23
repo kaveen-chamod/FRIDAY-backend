@@ -24,7 +24,7 @@ F.R.I.D.A.Y. persists runtime state across SQLite databases, Fernet-encrypted ag
 
 ```text
 FastAPI lifespan starts (app/main.py)
-  ├── BackupManager.restore_from_supabase()   [Runs BEFORE any DB/agent/scheduler init]
+  ├── BackupManager.restore_from_supabase()   [Runs once BEFORE any DB/agent/scheduler init]
   │     ├── Valid backup_latest.zip     -> Decrypt + verify manifest/SHA-256 -> atomic restore
   │     ├── Missing both backups        -> FIRST_DEPLOY_CLEAN
   │     ├── Corrupted latest            -> Fallback to backup_previous.zip
@@ -36,7 +36,8 @@ FastAPI lifespan starts (app/main.py)
 Shutdown (SIGTERM / FastAPI finally)
   ├── Cancel periodic & debounced tasks
   ├── Disconnect TelegramVoiceClient -> Stop TelegramBotService -> Stop SchedulerService & ProactiveDaemon
-  └── Bounded final synchronous backup (backup_latest.zip, timeout=12s) -> clean exit
+  ├── Bounded final backup (backup_latest.zip, timeout=12s)
+  └── Bounded Supabase outbox flush (4s); remaining work stays in SQLite
 ```
 
 ## 4. Rolling Fixed-Name Bucket Strategy (1GB Quota Protection)
@@ -45,3 +46,11 @@ To prevent unlimited file growth, only two fixed object keys exist in the Privat
 2. `backup_previous.zip` — previous validated `backup_latest.zip` promoted before overwriting.
 
 Both uploads use `file_options={"content-type": "application/zip", "upsert": "true"}` and verify post-upload SHA-256 digest consistency.
+
+Uploads require a verified restore state (`FIRST_DEPLOY_CLEAN`, a validated restore, or verified newer local state). A pending or failed restore blocks periodic, debounced, and shutdown uploads; `/health` exposes `restore_verified` and the loop logs when it is idle. Storage calls use `SUPABASE_BACKUP_REQUEST_TIMEOUT_SECONDS` (default 5 seconds, maximum 30); TLS certificate verification remains enabled.
+
+## 5. Local-First Supabase Synchronization
+
+Chat turns, long-term memory snapshots, tools, experiences, adaptations, master rules, and scheduled-task changes are committed to SQLite before cloud synchronization is queued. A durable outbox in `memory/persistence.db` is bounded by `FRIDAY_SUPABASE_WRITE_QUEUE_LIMIT` (default 500). Chat records are batched; memory snapshots replace an identical pending snapshot and are debounced by `FRIDAY_MEMORY_SYNC_DEBOUNCE_SECONDS` (default 1 second). Transient writes retry at most five times with backoff. Failed and overflowed work remains available locally and is surfaced through logs and the `supabase_sync` health diagnostics.
+
+Tools and chat history are hydrated into SQLite during startup; capability discovery and PWA history reads use that local cache. Scheduled tasks are fetched in bounded pages once at scheduler startup instead of querying Supabase on every polling cycle. Local SQLite remains the runtime fallback when Supabase is unavailable.

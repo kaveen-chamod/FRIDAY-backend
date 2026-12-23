@@ -28,6 +28,7 @@ and config/google_token.json out of Git, same as config/api_keys.json.
 from __future__ import annotations
 
 import sys
+from threading import Lock
 from pathlib import Path
 
 SCOPES = [
@@ -61,7 +62,17 @@ def is_authorized() -> bool:
     return _token_file().exists()
 
 
-def get_credentials():
+_credentials_lock = Lock()
+
+
+def get_credentials(*, interactive=True):
+    # One cached token file is shared by Calendar and Gmail. Release the lock
+    # before building clients or performing the independent service reads.
+    with _credentials_lock:
+        return _load_credentials(interactive=interactive)
+
+
+def _load_credentials(*, interactive):
     """Returns a valid Credentials object, running the interactive consent
     flow the first time (opens a browser). Raises with a clear, spoken-safe
     message if the client secret file hasn't been downloaded yet.
@@ -94,6 +105,8 @@ def get_credentials():
         except Exception:
             creds = None
 
+    if not interactive:
+        raise RuntimeError("Google sign-in required")
     creds_file = _creds_file()
     if not creds_file.exists():
         raise RuntimeError(
@@ -113,9 +126,9 @@ def get_credentials():
     return creds
 
 
-def get_service(api_name: str, api_version: str):
+def get_service(api_name: str, api_version: str, *, interactive=True):
     from googleapiclient.discovery import build
-    creds = get_credentials()
+    creds = get_credentials() if interactive else get_credentials(interactive=False)
     return build(api_name, api_version, credentials=creds, cache_discovery=False)
 
 

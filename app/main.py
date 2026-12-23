@@ -26,6 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 # .env ගොනුව නිවැරදිව load කරගැනීම
 load_dotenv(PROJECT_ROOT / ".env", override=True)
 
+from app.startup_checks import configure_diagnostics
+configure_diagnostics()
+
 # Application-wide structured logging
 logging.basicConfig(
     level=logging.INFO,
@@ -444,8 +447,18 @@ def _enforce_simulation_rate_limit() -> None:
         submissions.append(now)
 
 
+from app.runtime_lifecycle import DRAIN_SECONDS, finish, single_backend, stop_tasks
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    with single_backend():
+        async with _services(application):
+            yield
+
+
+@asynccontextmanager
+async def _services(application: FastAPI):
     if len(_API_TOKEN) < 32:
         raise RuntimeError(
             "Set FRIDAY_API_TOKEN to a random secret of at least 32 characters before startup."
@@ -455,6 +468,7 @@ async def lifespan(application: FastAPI):
     bridge = WebPlayerBridge()
     bridge.set_loop(event_loop)
     from app.backup_manager import BackupManager, bind_default_backup_manager
+    from app.scheduler import SchedulerService, bind_default_scheduler
 
     backup_manager = BackupManager()
     backup_manager.bind_loop(event_loop)
@@ -470,7 +484,10 @@ async def lifespan(application: FastAPI):
     telegram = None
     telegram_retry_task: asyncio.Task | None = None
     backup_loop_task: asyncio.Task | None = None
+    forex_monitor_task: asyncio.Task | None = None
     telegram_voice = None
+    jobs_worker = None
+    telegram_startup_task = None
     scheduler_service: Any = None
     proactive_daemon: Any = None
     simulation_service: SimulationJobManager | None = None
@@ -491,6 +508,9 @@ async def lifespan(application: FastAPI):
         digital_twin.bind_loop(event_loop)
         bind_default_engine(digital_twin)
         agent = FridayAgent(bridge)
+        from memory.persistence import get_persistence_store
+        persistence_store = get_persistence_store()
+        application.state.persistence_store = persistence_store
         application.state.bridge = bridge
 
         # ── Database Sync Reconciliation (Tools, Shared History, Long-Term Memory) ──
@@ -503,6 +523,7 @@ async def lifespan(application: FastAPI):
                 exc,
             )
         application.state.agent = agent
+        agent._runtime_state = application.state
         application.state.api_token = _API_TOKEN
         application.state.succession = agent.succession
         application.state.simulation_service = simulation_service
@@ -712,7 +733,7 @@ async def lifespan(application: FastAPI):
                 except Exception as exc:
                     _LOG.debug("Could not send Telegram startup notice: %s", exc)
 
-        telegram_startup_task: asyncio.Task | None = asyncio.create_task(
+        telegram_startup_task = asyncio.create_task(
             _send_startup_telegram_notice(),
             name="friday-telegram-startup-notice",
         )
@@ -723,7 +744,7 @@ async def lifespan(application: FastAPI):
 
         telegram_voice = None
         voice_settings = get_telegram_voice_settings()
-        if not voice_settings.is_configured:
+        if not voice_settings.is_configured or getattr(agent, "client", None) is None:
             _LOG.info("Telegram MTProto Voice Calling is DISABLED (unconfigured).")
             application.state.telegram_voice = None
         else:
@@ -758,7 +779,7 @@ async def lifespan(application: FastAPI):
                     except Exception:
                         pass
 
-        from app.scheduler import SchedulerService, bind_default_scheduler
+
         scheduler_service = SchedulerService(agent=agent, bridge=bridge, poll_interval=15.0)
         await scheduler_service.start()
         bind_default_scheduler(scheduler_service)
@@ -775,58 +796,52 @@ async def lifespan(application: FastAPI):
                 backup_manager.periodic_loop(),
                 name="friday-periodic-backup",
             )
+        if os.name == "nt":
+            try:
+                from friday_workspace_agent.forex_trading_agent.backend_monitor import monitor
+                forex_monitor_task = asyncio.create_task(monitor(), name="friday-forex-monitor")
+                application.state.forex_monitor_task = forex_monitor_task
+            except Exception as exc:
+                _LOG.warning("Forex monitor unavailable (%s).", type(exc).__name__)
+        from app.autonomous_tasks import run as run_private_jobs
+        jobs_worker = asyncio.create_task(run_private_jobs(application.state), name="private-jobs")
         yield
     finally:
         try:
-            if backup_loop_task is not None:
-                backup_loop_task.cancel()
-                await asyncio.gather(
-                    backup_loop_task, return_exceptions=True
-                )
+            await stop_tasks([
+                ("private-jobs", jobs_worker, 8),
+                ("forex-monitor", forex_monitor_task, 28),
+                ("backup-loop", backup_loop_task, 12),
+                ("telegram-startup", telegram_startup_task, 8),
+                ("telegram-retry", telegram_retry_task, 8),
+            ])
             if telegram_voice is not None:
-                try:
-                    await telegram_voice.disconnect()
-                except Exception as exc:
-                    _LOG.warning("Could not cleanly disconnect Telegram Voice client: %s", exc)
-                finally:
-                    telegram_voice = None
-            if "telegram_startup_task" in locals() and telegram_startup_task is not None:
-                telegram_startup_task.cancel()
-                await asyncio.gather(
-                    telegram_startup_task, return_exceptions=True
-                )
-            if telegram_retry_task is not None:
-                telegram_retry_task.cancel()
-                await asyncio.gather(
-                    telegram_retry_task, return_exceptions=True
-                )
+                await finish("telegram-voice", telegram_voice.disconnect())
             if telegram is not None:
-                await telegram.stop()
+                await finish("telegram-bot", telegram.stop(), 20)
+            if scheduler_service is not None:
+                await finish("scheduler", scheduler_service.stop())
+            if proactive_daemon is not None:
+                await finish("proactive", proactive_daemon.stop())
+            if defense_orchestrator is not None:
+                await finish("defense", defense_orchestrator.stop())
+            if simulation_service is not None:
+                await finish("simulation", simulation_service.shutdown())
         finally:
+            bind_default_scheduler(None)
+            bind_default_orchestrator(None)
+            bind_default_engine(None)
+            if digital_twin is not None:
+                digital_twin.bind_loop(None)
             try:
-                if scheduler_service is not None:
-                    await scheduler_service.stop()
-                if proactive_daemon is not None:
-                    await proactive_daemon.stop()
-                bind_default_scheduler(None)
-            except Exception:
-                pass
-            try:
-                bind_default_orchestrator(None)
-                if defense_orchestrator is not None:
-                    await defense_orchestrator.stop()
-                bind_default_engine(None)
-                if digital_twin is not None:
-                    digital_twin.bind_loop(None)
-                if simulation_service is not None:
-                    await simulation_service.shutdown()
+                await finish("backup", backup_manager.shutdown(timeout_seconds=12.0), 16)
+                persistence_store = getattr(application.state, "persistence_store", None)
+                if persistence_store is not None:
+                    await finish("supabase-writer", asyncio.to_thread(
+                        persistence_store.shutdown_supabase_writer, timeout_seconds=4.0
+                    ), 6)
             finally:
-                try:
-                    await backup_manager.shutdown(timeout_seconds=12.0)
-                except Exception as exc:
-                    _LOG.warning("[backup] Final shutdown backup encountered an error: %s", exc)
-                finally:
-                    bind_default_backup_manager(None)
+                bind_default_backup_manager(None)
                 bridge.set_loop(None)
 
 
@@ -852,6 +867,11 @@ app.add_middleware(
 @app.get("/")
 async def root() -> dict[str, str]:
     return {"status": "ok", "assistant": "F.R.I.D.A.Y.", "version": "1.0.0"}
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    return Response(status_code=204)
 
 
 @app.options("")
@@ -1025,7 +1045,17 @@ async def health(request: Request) -> dict[str, Any]:
     }
     if backup_mgr is not None:
         payload["backup"] = backup_mgr.get_diagnostics()
+    persistence_store = getattr(request.app.state, "persistence_store", None)
+    if persistence_store is not None:
+        payload["supabase_sync"] = persistence_store.get_sync_diagnostics()
     return payload
+
+
+@app.get("/api/services/status", dependencies=[Depends(require_api_token)])
+async def service_status(request: Request):
+    from app.service_status import snapshot
+    services = await asyncio.to_thread(snapshot, request.app.state)
+    return JSONResponse(services, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/telegram-webhook")
@@ -1082,12 +1112,23 @@ async def get_chat_history(
     if session_id.startswith("telegram-") and role != "MASTER":
         return {"history": [], "session_id": session_id}
 
-    history = store.load_chat_history(session_id=session_id, limit=limit, role=role)
+    history = store.load_chat_history(
+        session_id=session_id,
+        limit=limit,
+        role=role,
+        use_local_cache=True,
+    )
     return {"history": history, "session_id": session_id}
 
 
 @app.post("/api/chat-text", dependencies=[Depends(require_api_token)])
 async def chat_text(payload: ChatTextRequest, request: Request) -> dict[str, str]:
+    from app import private_memory
+    if private_memory.command(payload.message):
+        await asyncio.to_thread(_require_master,payload.master_passphrase)
+        reply=await private_memory.chat_answer(payload.message,("web",payload.session_id),"web")
+        return JSONResponse({"response":reply,"session_id":payload.session_id},
+                            headers={"Cache-Control":"private, no-store"})
     try:
         response = await _agent(request).chat_text(
             payload.message, payload.session_id, payload.speaker_token,
@@ -3553,6 +3594,12 @@ async def live_audio_socket(websocket: WebSocket) -> None:
             _LOG.debug("Live WebSocket was already closed during error handling.")
 
 
+from friday_workspace_agent.forex_trading_agent.dashboard_api import router as forex_dashboard_router
+app.include_router(forex_dashboard_router(require_api_token, _require_master))
+from app.private_memory import router as private_memory_router
+app.include_router(private_memory_router(require_api_token, _require_master))
+
+
 def run() -> None:
     import uvicorn
 
@@ -3568,19 +3615,24 @@ def run() -> None:
         host=host,
         port=port,
         reload=False,
+        timeout_graceful_shutdown=DRAIN_SECONDS,
     )
 
 
 if __name__ == "__main__":
     run()
 
-@app.get("/api/scheduler/tasks", dependencies=[Depends(require_api_token)])
-async def list_scheduled_tasks(request: Request, include_completed: bool = Query(default=False)) -> list[dict[str, Any]]:
+def _scheduler_store(request: Request) -> Any:
     scheduler = getattr(request.app.state, "scheduler", None)
     if scheduler is not None:
-        return scheduler.store.list_tasks(include_completed=include_completed)
+        return scheduler.store
     from app.scheduler import TaskStore
-    return TaskStore().list_tasks(include_completed=include_completed)
+    return TaskStore()
+
+
+@app.get("/api/scheduler/tasks", dependencies=[Depends(require_api_token)])
+async def list_scheduled_tasks(request: Request, include_completed: bool = Query(default=False)) -> list[dict[str, Any]]:
+    return _scheduler_store(request).list_tasks(include_completed=include_completed)
 
 
 @app.post("/api/scheduler/tasks", dependencies=[Depends(require_api_token)])
@@ -3598,13 +3650,36 @@ async def create_scheduled_task(payload: ScheduleTaskRequest, request: Request) 
 
 @app.delete("/api/scheduler/tasks/{task_id}", dependencies=[Depends(require_api_token)])
 async def delete_scheduled_task(task_id: str, request: Request) -> dict[str, Any]:
-    scheduler = getattr(request.app.state, "scheduler", None)
-    from app.scheduler import TaskStore
-    store = scheduler.store if scheduler is not None else TaskStore()
-    deleted = store.delete_task(task_id)
+    deleted = _scheduler_store(request).delete_task(task_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Task not found.")
     return {"status": "deleted", "task_id": task_id}
+
+
+@app.get("/api/scheduler/scheduled-calls", dependencies=[Depends(require_api_token)])
+async def list_scheduled_calls(request: Request, include_finished: bool = Query(default=False)) -> list[dict[str, Any]]:
+    return _scheduler_store(request).list_scheduled_calls(include_finished=include_finished)
+
+
+@app.delete("/api/scheduler/scheduled-calls/{schedule_id}", dependencies=[Depends(require_api_token)])
+async def cancel_scheduled_call_endpoint(schedule_id: str, request: Request) -> dict[str, Any]:
+    cancelled = _scheduler_store(request).cancel_scheduled_call(schedule_id)
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Scheduled call not found or already finished.")
+    return {"status": "cancelled", "schedule_id": schedule_id}
+
+
+@app.get("/api/scheduler/automated-tasks", dependencies=[Depends(require_api_token)])
+async def list_automated_tasks(request: Request, include_finished: bool = Query(default=False)) -> list[dict[str, Any]]:
+    return _scheduler_store(request).list_automated_tasks(include_finished=include_finished)
+
+
+@app.delete("/api/scheduler/automated-tasks/{auto_id}", dependencies=[Depends(require_api_token)])
+async def cancel_automated_task_endpoint(auto_id: str, request: Request) -> dict[str, Any]:
+    cancelled = _scheduler_store(request).cancel_automated_task(auto_id)
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Automated task not found or already finished.")
+    return {"status": "cancelled", "auto_id": auto_id}
 
 
 # ------------------------------------------------------------------------------

@@ -271,55 +271,29 @@ class PersonalAssistantService:
 
         self.store.get_or_create_personal_profile(uid)
         cal_status, cal_events = self._safe_calendar_events_for_date(target_date)
-        pending_tasks = self.store.list_personal_tasks(uid, status="PENDING", limit=20)
-
-        # Build occupied blocks from calendar events
-        occupied: list[tuple[int, int, str]] = []
-        schedule_items: list[dict[str, Any]] = []
+        from app.personal_insights import hm, rank, schedule
+        current = _colombo_now(now)
+        pending_tasks = self.store.list_personal_tasks(uid,status="PENDING",limit=200)
+        pending_tasks += self.store.list_personal_tasks(uid,status="IN_PROGRESS",limit=200)
+        pending_tasks.sort(key=lambda t:rank(t,current,target_date))
+        occupied = []
+        schedule_items = []
         for ev in cal_events:
-            s_min = ev.get("start_minute")
-            e_min = ev.get("end_minute")
-            if isinstance(s_min, int) and isinstance(e_min, int) and e_min > s_min:
-                occupied.append((s_min, e_min, str(ev.get("summary", "Calendar Event"))))
-                schedule_items.append({
-                    "type": "calendar_event",
-                    "title": str(ev.get("summary", "Calendar Event")),
-                    "start": f"{s_min // 60:02d}:{s_min % 60:02d}",
-                    "end": f"{e_min // 60:02d}:{e_min % 60:02d}",
-                })
-
-        # Slot tasks into free intervals from 08:00 (480) to 21:00 (1260)
-        cursor_min = 8 * 60
-        end_of_day = 21 * 60
-        occupied.sort(key=lambda x: x[0])
-
-        for t in pending_tasks:
-            dur = max(15, min(int(t.get("estimated_minutes") or 30), 180))
-            while cursor_min + dur <= end_of_day:
-                conflict = next(((os_, oe_) for os_, oe_, _ in occupied if not (cursor_min + dur <= os_ or cursor_min >= oe_)), None)
-                if conflict is None:
-                    slot_start = cursor_min
-                    slot_end = cursor_min + dur
-                    occupied.append((slot_start, slot_end, t["title"]))
-                    occupied.sort(key=lambda x: x[0])
-                    schedule_items.append({
-                        "type": "planned_task",
-                        "task_id": t["task_id"],
-                        "title": t["title"],
-                        "priority": t["priority"],
-                        "due_at": t.get("due_at", ""),
-                        "start": f"{slot_start // 60:02d}:{slot_start % 60:02d}",
-                        "end": f"{slot_end // 60:02d}:{slot_end % 60:02d}",
-                    })
-                    cursor_min = slot_end + 10
-                    break
-                cursor_min = conflict[1] + 10
+            left,right = ev.get("start_minute"),ev.get("end_minute")
+            if isinstance(left,int) and isinstance(right,int) and 0 <= left < right <= 1440:
+                occupied.append((left,right))
+                schedule_items.append({"type":"calendar_event","title":str(ev.get("summary","Calendar Event")),
+                                       "start":hm(left),"end":hm(right)})
+        planned,unplaced = schedule(pending_tasks,target_date,current,occupied)
+        schedule_items.extend(planned)
 
         schedule_items.sort(key=lambda x: x["start"])
         lines = [f"🗓️ Daily Plan for {plan_date_str} (Asia/Colombo) [Status: DRAFT]:"]
         if cal_status != "ok":
             lines.append("ℹ️ Google Calendar not connected — planned around your saved tasks.")
-        if not schedule_items:
+        if unplaced:
+            lines.append(f"Not scheduled ({len(unplaced)}) · "+", ".join(t["title"] for t in unplaced[:5]))
+        if not schedule_items and not unplaced:
             lines.append("• No appointments or pending tasks found for this date.")
         else:
             for item in schedule_items:

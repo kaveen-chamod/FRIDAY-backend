@@ -176,7 +176,7 @@ class HeadlessServiceTests(unittest.TestCase):
         agent._history = {}
         agent.model = "test-model"
         agent.client = SimpleNamespace(models=FakeModels())
-        agent._tool_declarations = lambda: []
+        agent._tool_declarations = lambda: [types.FunctionDeclaration(name="probe", description="Test tool")]
         agent._system_instruction = lambda: "test instruction"
         agent._dispatch = lambda name, arguments: "tool result"
 

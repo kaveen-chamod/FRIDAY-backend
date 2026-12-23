@@ -20,6 +20,7 @@ from typing import Any, Optional
 from app import access_control
 from app.self_coding.code_generator import AICodeGenerator, CodeGeneratorError
 from app.self_coding.context_builder import ContextBuilder, WorkspaceContext
+from app.self_coding import review
 from app.self_coding.patch_engine import PatchEngine
 from app.self_coding.schemas import PatchProposal, PatchStatus
 from app.self_coding.workspace_manager import (
@@ -50,6 +51,7 @@ class DevelopmentJob:
     validation: Optional[dict[str, Any]] = None
     tests_run: Optional[dict[str, Any]] = None
     error: Optional[str] = None
+    history: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,6 +73,7 @@ class DevelopmentJob:
             diffs=data.get("diffs") or [],
             validation=data.get("validation"),
             tests_run=data.get("tests_run"),
+            history=data.get("history", []),
             error=data.get("error"),
         )
 
@@ -145,6 +148,7 @@ class DevelopmentEngine:
         )
 
         with self._lock:
+            job.history.append({"at":job.created_at, "event":"pending"})
             self._jobs[job_id] = job
             self._persist_job(job)
 
@@ -157,17 +161,25 @@ class DevelopmentEngine:
         if not job:
             raise ValueError(f"Job not found: {job_id}")
 
-        self._update_job(job, status="analyzing")
+        with self._lock:
+            if job.status != "pending":
+                raise ValueError("Create a new job to regenerate a proposal.")
+            self._update_job(job, status="analyzing")
 
         try:
             # 1. Gather Context
             context = await self._gather_context(job)
+            context.relevant_files = {p:s for p,s in context.relevant_files.items() if not review.protected(p)}
+            outline = review.plan(context)
+            context.request_text += "\nReview these static observations against the request. Explain the fix and test plan in the description.\n" + outline
             self._update_job(job, status="generating")
 
             # 2. Invoke AI Code Generator
             proposal = await asyncio.to_thread(self.code_generator.generate_patch, context)
             job.title = proposal.title
-            job.description = proposal.description
+            if any(review.protected(f.path) for f in proposal.files):
+                raise ValueError("Protected target excluded from development jobs.")
+            job.description = proposal.description + ("\nStatic review\n" + outline if outline else "")
 
             # 3. Stage Patch Proposal
             if job.workspace_type == "cloud":
@@ -290,6 +302,8 @@ class DevelopmentEngine:
         if job.status != "awaiting_approval" or not job.patch_id:
             raise ValueError(f"Job {job_id} is not awaiting approval (status={job.status})")
 
+        if not run_tests or not job.content_hash:
+            raise ValueError("Development jobs require a reviewed patch and verification.")
         # Constant-time verification of Master Passphrase
         if not access_control.verify_master_passphrase(master_passphrase):
             raise PermissionError("Master Passphrase verification failed. Application denied.")
@@ -305,11 +319,6 @@ class DevelopmentEngine:
                 )
                 self.patch_engine.apply_patch(job.patch_id, master_passphrase=master_passphrase)
                 self._update_job(job, status="applied")
-
-                # 2. Run relevant tests
-                if run_tests:
-                    test_res = await asyncio.to_thread(self._run_local_tests)
-                    self._update_job(job, tests_run=test_res, status="tested")
 
             elif job.workspace_type == "laptop":
                 ws_id = job.workspace_id
@@ -341,15 +350,21 @@ class DevelopmentEngine:
                 )
                 self._update_job(job, status="applied")
 
-                # 3. Run tests on laptop agent
-                if run_tests:
+            try:
+                if job.workspace_type == "cloud":
+                    test_res = await asyncio.to_thread(self._run_local_tests)
+                else:
                     test_res = await self.bridge_manager.send_command(
-                        ws_id,
-                        "run_tests",
-                        {"test_target": "default", "timeout": 60.0},
-                        timeout=75.0,
-                    )
-                    self._update_job(job, tests_run=test_res, status="tested")
+                        ws_id, "run_tests", {"test_target":"default", "timeout":60.0}, timeout=75.0)
+                ok = review.passed(test_res)
+            except Exception:
+                test_res, ok = {"exit_code":-1, "success":False, "error":"Verification unavailable"}, False
+            if ok:
+                self._update_job(job, tests_run=test_res, status="tested", error=None)
+            else:
+                self._update_job(job, tests_run=test_res if isinstance(test_res, dict) else {"success":False},
+                                 error="Tests failed. Attempting rollback.")
+                await self.rollback_job(job_id, master_passphrase, reason="Automatic verification failed")
 
         except Exception as exc:
             self._update_job(job, error=str(exc))
@@ -376,7 +391,7 @@ class DevelopmentEngine:
 
         if job.workspace_type == "cloud":
             self.patch_engine.rollback_patch(job.patch_id, master_passphrase=master_passphrase, reason=reason)
-            self._update_job(job, status="rolled_back")
+            self._update_job(job, status="rolled_back", error=reason if reason == "Automatic verification failed" else None)
 
         elif job.workspace_type == "laptop":
             ws_id = job.workspace_id
@@ -393,26 +408,15 @@ class DevelopmentEngine:
                 },
                 timeout=60.0,
             )
-            self._update_job(job, status="rolled_back")
+            self._update_job(job, status="rolled_back", error=reason if reason == "Automatic verification failed" else None)
 
         return job
 
     def _run_local_tests(self) -> dict[str, Any]:
-        """Runs test discovery locally using sandboxed subprocess execution."""
-        import subprocess
-        import sys
-
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_self_coding_*.py"]
+        """Run project checks away from the active workspace."""
         start_t = time.monotonic()
         try:
-            res = subprocess.run(
-                cmd,
-                cwd=str(self.workspace_root),
-                capture_output=True,
-                text=True,
-                timeout=60.0,
-                check=False,
-            )
+            res = review.regression(self.workspace_root)
             duration = round(time.monotonic() - start_t, 3)
             return {
                 "exit_code": res.returncode,
@@ -436,6 +440,10 @@ class DevelopmentEngine:
             for k, v in kwargs.items():
                 setattr(job, k, v)
             job.updated_at = datetime.now(timezone.utc).isoformat()
+            if "status" in kwargs or "tests_run" in kwargs or kwargs.get("error"):
+                event = kwargs.get("status", "verification_failed" if "tests_run" in kwargs else "error")
+                job.history.append({"at":job.updated_at, "event":event, "patch_id":job.patch_id,
+                                    "content_hash":job.content_hash})
             self._persist_job(job)
 
     def _persist_job(self, job: DevelopmentJob) -> None:
@@ -477,7 +485,7 @@ class DevelopmentEngine:
         status_map = {
             PatchStatus.AWAITING_APPROVAL.value: "awaiting_approval",
             PatchStatus.APPROVED.value: "awaiting_approval",
-            PatchStatus.APPLIED.value: "applied" if not job.tests_run else "tested",
+            PatchStatus.APPLIED.value: "tested" if review.passed(job.tests_run) else "applied",
             PatchStatus.ROLLED_BACK.value: "rolled_back",
         }
         new_status = status_map.get(patch.status.value)
@@ -517,7 +525,7 @@ class DevelopmentEngine:
             status_map = {
                 "AWAITING_APPROVAL": "awaiting_approval",
                 "APPROVED": "awaiting_approval",
-                "APPLIED": "applied" if not job.tests_run else "tested",
+                "APPLIED": "tested" if review.passed(job.tests_run) else "applied",
                 "ROLLED_BACK": "rolled_back",
             }
             new_status = status_map.get(str(status_val).upper())

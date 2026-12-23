@@ -434,7 +434,7 @@ def parse_visual_transform_tag(text: str) -> tuple[dict[str, Any] | None, str]:
 
 SYSTEM_PROMPT = """You are Friday, the user's capable, composed, tactical assistant.
 Your name is pronounced as a single natural word "Friday" (never spell it out letter by letter as F-R-I-D-A-Y, never use dots in your name).
-Always address the user respectfully as 'Sir'.
+Use the verified speaker's preferred form of address naturally. Do not start every reply with a title.
 
 LANGUAGE RULES:
 Support English, Sinhala (සිංහල), and Singlish. Reply in the language of the user's latest message.
@@ -509,12 +509,13 @@ class FridayAgent:
         self.live_model = os.environ.get(
             "FRIDAY_GEMINI_LIVE_MODEL", "gemini-3.8-live"
         ).strip()
-        key = _api_key()
+        try:
+            key = _api_key()
+        except (RuntimeError, AttributeError, ValueError) as exc:
+            _LOG.warning("Gemini configuration unavailable (%s)", type(exc).__name__)
+            key = ""
         if not key:
-            raise RuntimeError(
-                "Gemini API key is missing. Set FRIDAY_GEMINI_API_KEY or add "
-                "gemini_api_key to config/api_keys.json."
-            )
+            _LOG.warning("Gemini unavailable. Gemini voice and generation will be disabled.")
         from app.network_resilience import get_safe_proxy_url
         client_args: dict[str, Any] = {
             "http2": False,
@@ -540,7 +541,7 @@ class FridayAgent:
                 timeout=45_000,
                 client_args=client_args,
             ),
-        )
+        ) if key else None
         self._registry_lock = threading.RLock()
         self._dynamic_tool_names: set[str] = set()
         self._history: dict[str, list[types.Content]] = {}
@@ -585,13 +586,13 @@ class FridayAgent:
         """Hydrate _family_shared_history from Supabase chat_history table or local fallback."""
         try:
             from memory.persistence import get_persistence_store
-            chat_rows = get_persistence_store().load_chat_history(limit=30)
+            chat_rows = get_persistence_store().load_chat_history(limit=200)
             if chat_rows:
                 self._family_shared_history = [
                     {"speaker": str(row.get("speaker", "Guest")), "text": str(row.get("text", ""))}
                     for row in chat_rows
                     if isinstance(row, dict) and "speaker" in row and "text" in row
-                ]
+                ][-30:]
                 return
         except Exception as exc:
             self.bridge.write_log(f"[Persistence] Chat history hydration warning: {exc}")
@@ -651,7 +652,7 @@ class FridayAgent:
             access_control.register_dynamic_tool_permission(rec.name, allowed_for_standard=True)
             if sync_memory and hasattr(self, "capability_engine") and self.capability_engine:
                 try:
-                    self.capability_engine.discover_all()
+                    self.capability_engine.discover_all(force_refresh=True)
                     self.capability_engine.sync_to_memory()
                 except Exception:
                     pass
@@ -730,7 +731,7 @@ class FridayAgent:
             source = staged_path.read_text(encoding="utf-8")
         else:
             try:
-                tools = get_persistence_store().load_tools()
+                tools = get_persistence_store().load_tools(use_local_cache=True)
                 for t in tools:
                     if t.get("name") == name:
                         source = t.get("source", "")
@@ -921,38 +922,40 @@ class FridayAgent:
 
         # 1. Load Tools from Supabase DB
         try:
+            # One startup read hydrates the SQLite cache; capability discovery uses that cache.
             tools = await asyncio.to_thread(store.load_tools)
             for tool in tools:
                 t_name = tool.get("name")
                 t_source = tool.get("source")
-                t_status = tool.get("status")
-                if t_name and t_source and t_status != "quarantined":
+                from app.startup_checks import loadable_tool
+                if loadable_tool(tool):
                     success = self.register_dynamic_tool(t_name, t_source, sync_memory=False)
                     if success:
                         counts["tools"] += 1
             if counts["tools"] > 0 and hasattr(self, "capability_engine") and self.capability_engine:
                 try:
-                    self.capability_engine.discover_all()
+                    self.capability_engine.discover_all(force_refresh=True)
                     self.capability_engine.sync_to_memory()
                 except Exception as exc:
                     self.bridge.write_log(f"[CapabilityEngine] Dynamic tools sync warning: {exc}")
-            _LOG.info("Reconciled %d tools from Supabase DB.", counts["tools"])
+            _LOG.info("Reconciled %d tools from Supabase DB. Skipped %d inactive or invalid records.", counts["tools"],len(tools)-counts["tools"])
         except Exception as exc:
             _LOG.critical("Failed to load tools from Supabase: %s", exc)
 
-        # 2. Load Shared History from Supabase DB
+        # Shared history was hydrated once by __init__; avoid repeating the same read.
         try:
-            history = await asyncio.to_thread(store.load_chat_history, 30)
+            history = await asyncio.to_thread(
+                store.load_chat_history, 30, use_local_cache=True
+            )
             if history:
                 self._family_shared_history = [
                     {"speaker": str(row.get("speaker", "Guest")), "text": str(row.get("text", ""))}
                     for row in history
                     if isinstance(row, dict) and "speaker" in row and "text" in row
                 ]
-                counts["history"] = len(self._family_shared_history)
-            _LOG.info("Reconciled %d history entries from Supabase DB.", counts["history"])
+            counts["history"] = len(self._family_shared_history)
         except Exception as exc:
-            _LOG.critical("Failed to load shared history from Supabase: %s", exc)
+            _LOG.warning("Could not hydrate shared history from local cache: %s", exc)
 
         # 3. Load Long-term Memory from Supabase DB
         try:
@@ -1078,6 +1081,8 @@ class FridayAgent:
         from app.tool_maker import ToolMaker
 
         def generate(prompt: str) -> str:
+            if self.client is None:
+                raise RuntimeError("Tool generation needs a configured Gemini client.")
             from app.network_resilience import call_gemini_with_retry
             response = call_gemini_with_retry(
                 lambda: self.client.models.generate_content(
@@ -1511,7 +1516,8 @@ class FridayAgent:
             detail = str(arguments.get("detail_level") or "summary")
             role = access_control.current_role()
             if hasattr(self, "capability_engine") and self.capability_engine:
-                return self.capability_engine.format_report(role=role, category=cat, detail_level=detail)
+                from app.live_capabilities import for_prompt
+                return self.capability_engine.format_report(role=role, category=cat, detail_level=detail) + for_prompt(self)
             return "Capability engine is currently unavailable."
         if name == "audit_capabilities":
             role = access_control.current_role()
@@ -1679,9 +1685,8 @@ class FridayAgent:
         role = access_control.current_role()
         title_and_greeting = {
             "MASTER": (
-                'Address the verified Master as "Sir". If greeting him, say: '
-                '"Hello Sir. All systems standing by. How can I assist you?" '
-                'or "ඔව් Sir" in natural spoken Sinhala; otherwise greet naturally in his language.'
+                'Address the verified Master respectfully. Use "Sir" occasionally when natural. '
+                'Greet in his language without making claims about service health.'
             ),
             "FATHER": (
                 'Address the verified Father as "Sir". If greeting him, say: '
@@ -1769,8 +1774,18 @@ class FridayAgent:
             "ask the user to clarify before calling tools. Never substitute or fabricate times."
         )
 
+        from app.live_capabilities import for_prompt
+        from app.conversation import STYLE
+        from app.reasoning import BRIEF
+        role_prompt += STYLE + BRIEF + for_prompt(self)
+        if access_control.is_verified_telegram_owner() or (role=="MASTER" and access_control.current_master_passphrase()):
+            from memory.private_context import response_style
+            role_prompt += response_style()
         master_rules_block = self._format_master_rules_block(role)
         base_prompt = master_rules_block + SYSTEM_PROMPT + role_prompt + temporal_context + phonetic_context + shared_memory_text + exp_text
+        if role == "MASTER" or access_control.is_verified_telegram_owner():
+            from friday_workspace_agent.forex_trading_agent.friday_forex import CONTEXT
+            base_prompt += CONTEXT
 
         if role not in {"MASTER", "FATHER", "MOTHER"} or not get_memory_provider_access_enabled():
             return base_prompt
@@ -1799,10 +1814,13 @@ class FridayAgent:
             return ""
 
     def _chat_sync_compat(self, session_id: str, text: str, speaker_role: str = "GUEST", speaker_name: str = "Guest") -> str:
+        # Determine compatibility before dispatch. A TypeError inside a tool must not replay the turn.
+        import inspect
         try:
-            return self._chat_sync(session_id, text, speaker_role=speaker_role, speaker_name=speaker_name)
+            inspect.signature(self._chat_sync).bind(session_id,text,speaker_role=speaker_role,speaker_name=speaker_name)
         except TypeError:
-            return self._chat_sync(session_id, text)
+            return self._chat_sync(session_id,text)
+        return self._chat_sync(session_id,text,speaker_role=speaker_role,speaker_name=speaker_name)
 
     def record_chat_turn(
         self,
@@ -1873,22 +1891,70 @@ class FridayAgent:
     def _chat_sync(self, session_id: str, text: str, speaker_role: str = "GUEST", speaker_name: str = "Guest") -> str:
         text = access_control.redact_passphrase_from_text(text)
         self._current_user_transcript = text
+        from app.conversation import Dialogue
+        from app.reasoning import Advisor
+        from app.decision_matrix import START,CHANGE_PREFIX
+        advisor=vars(self).setdefault("_advisor",Advisor())
+        key=(session_id,access_control.current_role(),access_control.is_verified_telegram_owner())
+        from app.reply_style import ReplyGuide
+        guide = vars(self).setdefault("_reply_guide",ReplyGuide())
+        if START.match(text.strip()) or CHANGE_PREFIX.match(text.strip()):
+            guide.forget(key)
+            return advisor.prepare(key,text)[1]
+        dialogue = vars(self).get("_service_dialogue")
+        if dialogue is None:
+            dialogue = vars(self).setdefault("_service_dialogue", Dialogue())
+        reply = dialogue.reply(self,session_id,text)
+        if reply is not None:
+            guide.forget(key)
+            advisor.reset(key)
+            return reply
+        if access_control.current_role()=="MASTER" or access_control.is_verified_telegram_owner():
+            from friday_workspace_agent.forex_trading_agent import friday_forex
+            owner=access_control.get_configured_telegram_owner_id()
+            local_answer=friday_forex.route(friday_forex.ROOT,text,session_id,owner)
+            if local_answer is not None:
+                guide.forget(key)
+                advisor.reset(key)
+                return local_answer
+        advice,local=advisor.prepare(key,text)
+        if local is not None:
+            guide.forget(key)
+            return local
         from app.scheduler import enter_turn_user_text, leave_turn_user_text
         _turn_text_tok = enter_turn_user_text(text)
         try:
-            return self._chat_sync_inner(session_id, text, speaker_role=speaker_role, speaker_name=speaker_name)
+            return self._chat_sync_inner(session_id, text, speaker_role=speaker_role, speaker_name=speaker_name, advice=advice)
         finally:
             leave_turn_user_text(_turn_text_tok)
 
-    def _chat_sync_inner(self, session_id: str, text: str, speaker_role: str = "GUEST", speaker_name: str = "Guest") -> str:
+    def _chat_sync_inner(self, session_id: str, text: str, speaker_role: str = "GUEST", speaker_name: str = "Guest", advice=None) -> str:
+        from app.reasoning import allowed_tools, guidance, evidence_check
+        from app.text_provider import TextTurn, get_active_provider
+        from app.conversation import failure
+        from app.reply_style import ReplyGuide, clean_reply
+        key = (session_id,access_control.current_role(),access_control.is_verified_telegram_owner())
+        guide = vars(self).setdefault("_reply_guide",ReplyGuide())
+        turn = guide.prepare(key,text,bool(getattr(self,"_history",{}).get(session_id)))
+        if turn.local:
+            guide.remember(key,text,turn)
+            return turn.local
+        provider = get_active_provider()
+        if provider == "gemini" and self.client is None:
+            return failure(text,"Gemini",missing=True)
         history = self._history.setdefault(session_id, [])
         contents: list[Any] = [*history, types.Content(
             role="user", parts=[types.Part(text=text)]
         )]
-        tool = types.Tool(function_declarations=self._tool_declarations())
+        from app import adaptive
+        personal = access_control.is_verified_telegram_owner() or (
+            access_control.current_role() == "MASTER" and bool(access_control.current_master_passphrase()))
+        style_hint = adaptive.hints(text) if personal else ""
+        declarations=[] if turn.follow else allowed_tools(advice,text,self._tool_declarations())
+        tool = types.Tool(function_declarations=declarations)
         config = types.GenerateContentConfig(
-            system_instruction=self._system_instruction(),
-            tools=[tool],
+            system_instruction=self._system_instruction()+guidance(advice,text)+turn.guidance+style_hint,
+            tools=[tool] if declarations else None,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             max_output_tokens=2048,
         )
@@ -1896,14 +1962,26 @@ class FridayAgent:
         call_count = 0
         answer = ""
         from app.network_resilience import call_gemini_with_retry
+        alternate = None
+        allowed = {d.name for d in tool.function_declarations or []}
+        evidence = []
         for _ in range(MAX_TOOL_ROUNDS):
-            response = call_gemini_with_retry(
-                lambda: self.client.models.generate_content(
-                    model=self.model, contents=contents, config=config
-                ),
-                description=f"chat_text (session={session_id})",
-                logger=_LOG,
-            )
+            try:
+                if provider == "gemini":
+                    response = call_gemini_with_retry(
+                        lambda: self.client.models.generate_content(
+                            model=self.model, contents=contents, config=config
+                        ),
+                        description="chat_text",
+                        logger=_LOG,
+                    )
+                else:
+                    if alternate is None:
+                        alternate = TextTurn(provider, declarations, config.system_instruction, contents)
+                    response = alternate.generate(contents)
+            except Exception as exc:
+                _LOG.warning("Text request failed provider=%s error=%s", provider,type(exc).__name__)
+                return failure(text,provider,ran=bool(call_count))
             content = self._response_content(response)
             calls = [
                 part.function_call for part in (getattr(content, "parts", None) or [])
@@ -1920,8 +1998,14 @@ class FridayAgent:
             for function_call in calls:
                 name = str(function_call.name or "")
                 arguments = dict(function_call.args or {})
-                self.bridge.write_log(f"TOOL: {name}")
-                result = self._dispatch(name, arguments)
+                from app.live_capabilities import tool_outcome
+                if name not in allowed:
+                    result = "Denied. Tool is not permitted for this conversation."
+                else:
+                    self.bridge.write_log(f"TOOL: {name}")
+                    result = self._dispatch(name, arguments)
+                outcome = tool_outcome(result)
+                evidence.append((name,outcome))
                 responses.append(types.Part(
                     function_response=types.FunctionResponse(
                         name=name, response={"result": result}
@@ -1933,11 +2017,19 @@ class FridayAgent:
             raise RuntimeError("The model exceeded the maximum tool-call rounds.")
 
         if not answer:
-            raise RuntimeError("Gemini returned no text response.")
+            raise RuntimeError("Text provider returned no answer.")
 
+        from app.conversation import verified_answer
+        answer = verified_answer(text,clean_reply(text,answer),evidence)
+        answer = evidence_check(advice,text,answer,evidence)
+        if personal and not evidence:
+            answer = adaptive.check_claim(text, answer)
         transform_payload, clean_answer = parse_visual_transform_tag(answer)
-        if transform_payload:
+        if transform_payload and not turn.follow:
             self.bridge._emit("visual_transform", transform_payload)
+        if transform_payload and turn.follow:
+            answer = clean_answer
+        guide.remember(key,text,turn)
 
         history.extend((
             types.Content(role="user", parts=[types.Part(text=text)]),
@@ -1953,6 +2045,8 @@ class FridayAgent:
             session_id=session_id,
         )
 
+        if personal and not evidence and not transform_payload:
+            answer = adaptive.review(key, text, answer)
         self.bridge._emit("assistant_reply", {"session_id": session_id, "text": answer})
         return answer
 
@@ -2049,7 +2143,8 @@ class FridayAgent:
                     self.record_chat_turn(role, speaker_name, clean_text.strip(), resp, session_id=session_id)
                     return resp
 
-                if self._has_tool_creation_intent(clean_text):
+                from app.reasoning import classify
+                if self._has_tool_creation_intent(clean_text) and not classify(clean_text):
                     resp = await self._handle_tool_creation(clean_text.strip(), role, master_passphrase)
                     self.record_chat_turn(role, speaker_name, clean_text.strip(), resp, session_id=session_id)
                     return resp
@@ -2096,6 +2191,8 @@ class FridayAgent:
             raise ValueError("Audio payload exceeds the 25 MB limit.")
         if not mime_type.startswith("audio/"):
             raise ValueError("Audio uploads must use an audio MIME type.")
+        if self.client is None:
+            raise RuntimeError("Speech transcription needs Gemini.")
         from app.network_resilience import call_gemini_with_retry
         response = call_gemini_with_retry(
             lambda: self.client.models.generate_content(
@@ -2123,6 +2220,8 @@ class FridayAgent:
         clean_text = re.sub(r'\bFRIDAY\b', 'Friday', clean_text).strip()
 
         try:
+            if self.client is None:
+                raise RuntimeError("Gemini speech unavailable")
             voice_config = types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede")
@@ -2197,6 +2296,8 @@ class FridayAgent:
         master_passphrase: str | None = None,
         client_type: str = "web",
     ) -> AsyncGenerator[tuple[Any, dict[str, str] | None], None]:
+        if self.client is None:
+            raise RuntimeError("Live voice needs Gemini.")
         speaker = self._verified_speaker(speaker_token)
         role = speaker["role"] if speaker else "GUEST"
         if speaker and speaker.get("enrolled_role") == "MASTER":

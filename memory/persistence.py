@@ -250,6 +250,25 @@ def parse_supabase_error_details(exc: Exception) -> dict[str, Any]:
     return info
 
 
+def _redact_supabase_log_value(value: Any) -> str:
+    text = str(value or "")
+    text = re.sub(
+        r"(?i)\b(apikey|api[_-]?key|access[_-]?token|authorization|service[_-]?role[_-]?key|"
+        r"supabase[_-]?key|secret[_-]?key)"
+        r"([=:]\s*|%3[dD])([^&\s,;]+)",
+        r"\1=<redacted>",
+        text,
+    )
+    text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <redacted>", text)
+    text = re.sub(r"\bsb_secret_[A-Za-z0-9_-]+", "<redacted-secret-key>", text)
+    text = re.sub(
+        r"(?<![\w-])[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![\w-])",
+        "<redacted-jwt>",
+        text,
+    )
+    return text
+
+
 def format_supabase_error_log(
     operation: str,
     table: str,
@@ -260,10 +279,47 @@ def format_supabase_error_log(
     err = err_details if isinstance(err_details, dict) else parse_supabase_error_details(exc)
     status_part = f"HTTP {err['status']}" if err['status'] else "NetworkError"
     code_part = f" [{err['code']}]" if err['code'] else ""
-    msg_part = f": {err['message']}" if err['message'] else ""
-    hint_part = f" (hint: {err['hint']})" if err['hint'] else ""
-    details_part = f" (details: {err['details']})" if err['details'] else ""
+    message = _redact_supabase_log_value(err["message"])
+    hint = _redact_supabase_log_value(err["hint"])
+    details = _redact_supabase_log_value(err["details"])
+    msg_part = f": {message}" if message else ""
+    hint_part = f" (hint: {hint})" if hint else ""
+    details_part = f" (details: {details})" if details else ""
     return f"Supabase {operation} on '{table}' failed ({status_part}{code_part}){msg_part}{hint_part}{details_part}"
+
+
+_SUPABASE_WARN_LOCK = threading.Lock()
+_SUPABASE_WARN_STATE: dict[tuple[str, str, str], tuple[float, int]] = {}
+
+
+def log_supabase_fallback_warning(
+    logger: logging.Logger,
+    operation: str,
+    table: str,
+    exc: Exception,
+    *,
+    fallback_note: str = "using local fallback",
+    cooldown_seconds: float = 60.0,
+) -> None:
+    """Rate-limit repeated identical Supabase transient fallback warnings (e.g. HTTP 526 bursts)."""
+    err = parse_supabase_error_details(exc)
+    key = (operation, table, str(err.get("status") or type(exc).__name__))
+    msg = format_supabase_error_log(operation, table, exc, err_details=err)
+    now = time.monotonic()
+    with _SUPABASE_WARN_LOCK:
+        prev_ts, suppressed = _SUPABASE_WARN_STATE.get(key, (0.0, 0))
+        if prev_ts == 0.0 or (now - prev_ts) >= cooldown_seconds:
+            _SUPABASE_WARN_STATE[key] = (now, 0)
+            if suppressed > 0:
+                logger.warning(
+                    "%s; %s (suppressed %d repeated errors)",
+                    msg, fallback_note, suppressed,
+                )
+            else:
+                logger.warning("%s; %s", msg, fallback_note)
+            return
+        _SUPABASE_WARN_STATE[key] = (prev_ts, suppressed + 1)
+    logger.debug("%s; %s (rate-limited)", msg, fallback_note)
 
 
 def execute_supabase_request(
@@ -320,7 +376,25 @@ class PersistenceStore:
         self._mem_conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         self._unavailable_tables: set[str] = set()
+        try:
+            self._supabase_queue_limit = max(
+                1, int(os.environ.get("FRIDAY_SUPABASE_WRITE_QUEUE_LIMIT", "500"))
+            )
+        except ValueError:
+            self._supabase_queue_limit = 500
+        self._supabase_writer: threading.Thread | None = None
+        self._supabase_writer_stop = threading.Event()
+        self._supabase_writer_wakeup = threading.Event()
+        self._supabase_sync_last_error: str | None = None
+        self._supabase_sync_last_success: str | None = None
         self._init_sqlite()
+        if self.has_supabase:
+            with self._lock:
+                pending = self._get_connection().execute(
+                    "SELECT 1 FROM supabase_write_queue WHERE status = 'pending' LIMIT 1"
+                ).fetchone()
+            if pending:
+                self._ensure_supabase_writer()
 
     def _get_connection(self) -> sqlite3.Connection:
         if self._mem_conn is None:
@@ -328,6 +402,8 @@ class PersistenceStore:
         return self._mem_conn
 
     def close(self) -> None:
+        if not self.shutdown_supabase_writer(timeout_seconds=3.0):
+            return
         with self._lock:
             if self._mem_conn is not None:
                 try:
@@ -376,6 +452,37 @@ class PersistenceStore:
                     );
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS supabase_write_queue (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        table_name TEXT NOT NULL,
+                        endpoint TEXT NOT NULL,
+                        method TEXT NOT NULL,
+                        prefer_header TEXT NOT NULL DEFAULT '',
+                        payload TEXT NOT NULL,
+                        dedupe_key TEXT UNIQUE,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_attempt_at REAL NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_supabase_write_queue_ready "
+                    "ON supabase_write_queue(next_attempt_at, id);"
+                )
+                queue_columns = {
+                    row[1] for row in conn.execute(
+                        "PRAGMA table_info(supabase_write_queue)"
+                    ).fetchall()
+                }
+                if "status" not in queue_columns:
+                    conn.execute(
+                        "ALTER TABLE supabase_write_queue "
+                        "ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';"
+                    )
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS experiences (
@@ -840,6 +947,322 @@ class PersistenceStore:
                     "CREATE INDEX IF NOT EXISTS idx_cred_refs_agent ON credential_references(agent_id, tenant_id, status);"
                 )
 
+    def _enqueue_supabase_write(
+        self,
+        table: str,
+        payload: dict[str, Any],
+        *,
+        endpoint: str | None = None,
+        method: str = "POST",
+        prefer: str = "",
+        dedupe_key: str | None = None,
+        delay_seconds: float = 0.0,
+    ) -> bool:
+        """Persist cloud work locally before waking the bounded background writer."""
+        now = time.time()
+        payload_json = json.dumps(payload, ensure_ascii=False, default=str)
+        endpoint = endpoint or table
+        try:
+            with self._lock:
+                conn = self._get_connection()
+                with conn:
+                    if dedupe_key:
+                        existing = conn.execute(
+                            "SELECT id FROM supabase_write_queue WHERE dedupe_key = ?",
+                            (dedupe_key,),
+                        ).fetchone()
+                        if existing:
+                            conn.execute(
+                                """
+                                UPDATE supabase_write_queue
+                                SET table_name = ?, endpoint = ?, method = ?,
+                                    prefer_header = ?, payload = ?, attempts = 0,
+                                    next_attempt_at = ?, status = 'pending', created_at = ?
+                                WHERE dedupe_key = ?
+                                """,
+                                (
+                                    table, endpoint, method, prefer, payload_json,
+                                    now + max(0.0, delay_seconds),
+                                    datetime.now(timezone.utc).isoformat(),
+                                    dedupe_key,
+                                ),
+                            )
+                        else:
+                            pending = conn.execute(
+                                "SELECT COUNT(*) FROM supabase_write_queue"
+                            ).fetchone()[0]
+                            if pending >= self._supabase_queue_limit:
+                                _LOG.error(
+                                    "Supabase write queue is full (%d/%d); %s remains in SQLite and was not queued.",
+                                    pending, self._supabase_queue_limit, table,
+                                )
+                                return False
+                            conn.execute(
+                                """
+                                INSERT INTO supabase_write_queue
+                                    (table_name, endpoint, method, prefer_header, payload,
+                                     dedupe_key, next_attempt_at, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    table, endpoint, method, prefer, payload_json,
+                                    dedupe_key, now + max(0.0, delay_seconds),
+                                    datetime.now(timezone.utc).isoformat(),
+                                ),
+                            )
+                    else:
+                        pending = conn.execute(
+                            "SELECT COUNT(*) FROM supabase_write_queue"
+                        ).fetchone()[0]
+                        if pending >= self._supabase_queue_limit:
+                            _LOG.error(
+                                "Supabase write queue is full (%d/%d); %s remains in SQLite and was not queued.",
+                                pending, self._supabase_queue_limit, table,
+                            )
+                            return False
+                        conn.execute(
+                            """
+                            INSERT INTO supabase_write_queue
+                                (table_name, endpoint, method, prefer_header, payload,
+                                 next_attempt_at, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                table, endpoint, method, prefer, payload_json,
+                                now + max(0.0, delay_seconds),
+                                datetime.now(timezone.utc).isoformat(),
+                            ),
+                        )
+        except sqlite3.Error:
+            _LOG.exception(
+                "Could not durably queue Supabase write for table '%s'; local data remains available.",
+                table,
+            )
+            return False
+
+        self._ensure_supabase_writer()
+        self._supabase_writer_wakeup.set()
+        return True
+
+    def queue_supabase_write(
+        self,
+        table: str,
+        payload: dict[str, Any],
+        *,
+        endpoint: str | None = None,
+        method: str = "POST",
+        prefer: str = "",
+    ) -> bool:
+        """Queue a local-first cloud write for integrations sharing this store."""
+        if not self.supabase_url or not self.supabase_key:
+            return False
+        return self._enqueue_supabase_write(
+            table, payload, endpoint=endpoint, method=method, prefer=prefer
+        )
+
+    def _ensure_supabase_writer(self) -> None:
+        with self._lock:
+            if self._supabase_writer is not None and self._supabase_writer.is_alive():
+                return
+            self._supabase_writer_stop.clear()
+            self._supabase_writer = threading.Thread(
+                target=self._supabase_writer_loop,
+                name="friday-supabase-writer",
+                daemon=True,
+            )
+            self._supabase_writer.start()
+
+    def _next_supabase_write_batch(self) -> tuple[list[dict[str, Any]], float | None]:
+        with self._lock:
+            conn = self._get_connection()
+            conn.row_factory = sqlite3.Row
+            first = conn.execute(
+                """
+                SELECT current.*
+                FROM supabase_write_queue AS current
+                WHERE current.status = 'pending'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM supabase_write_queue AS earlier
+                      WHERE earlier.table_name = current.table_name
+                        AND earlier.id < current.id
+                        AND earlier.status = 'failed'
+                  )
+                ORDER BY current.id
+                LIMIT 1
+                """
+            ).fetchone()
+            if first is None:
+                return [], None
+            now = time.time()
+            stopping = self._supabase_writer_stop.is_set()
+            wait_seconds = max(0.0, float(first["next_attempt_at"]) - now)
+            if wait_seconds > 0 and not stopping:
+                return [], min(wait_seconds, 1.0)
+
+            first_item = dict(first)
+            batch = [first_item]
+            if first_item["table_name"] == "chat_history" and first_item["method"] == "POST":
+                candidates = conn.execute(
+                    "SELECT * FROM supabase_write_queue WHERE id > ? ORDER BY id LIMIT 49",
+                    (first_item["id"],),
+                ).fetchall()
+                for candidate in candidates:
+                    item = dict(candidate)
+                    if (
+                        item["status"] != "pending"
+                        or item["table_name"] != first_item["table_name"]
+                        or item["endpoint"] != first_item["endpoint"]
+                        or item["method"] != first_item["method"]
+                        or item["prefer_header"] != first_item["prefer_header"]
+                        or (item["next_attempt_at"] > now and not stopping)
+                    ):
+                        break
+                    batch.append(item)
+            return batch, 0.0
+
+    def _submit_supabase_write_batch(self, batch: list[dict[str, Any]]) -> bool:
+        first = batch[0]
+        records = [json.loads(item["payload"]) for item in batch]
+        try:
+            timeout = min(
+                5.0,
+                max(0.25, float(os.environ.get("FRIDAY_SUPABASE_WRITE_TIMEOUT_SECONDS", "2.5"))),
+            )
+        except ValueError:
+            timeout = 2.5
+        try:
+            request_payload: Any = records if first["method"] == "POST" else records[0]
+            req = urllib.request.Request(
+                f"{self.supabase_url}/rest/v1/{first['endpoint']}",
+                data=(
+                    None if first["method"] == "DELETE"
+                    else json.dumps(request_payload).encode("utf-8")
+                ),
+                headers=self.get_headers(
+                    include_content_type=True,
+                    prefer=first["prefer_header"] or None,
+                ),
+                method=first["method"],
+            )
+            status, _ = execute_supabase_request(req, timeout=timeout, max_retries=0)
+            if not 200 <= status < 300:
+                raise RuntimeError(f"unexpected HTTP status {status}")
+        except Exception as exc:
+            retryable = isinstance(
+                exc, (urllib.error.URLError, TimeoutError, OSError)
+            )
+            status_code = getattr(exc, "code", None)
+            if status_code is not None:
+                retryable = int(status_code) == 429 or int(status_code) >= 500
+                if int(status_code) == 404:
+                    self.mark_unavailable_if_404(first["table_name"], exc)
+            with self._lock:
+                conn = self._get_connection()
+                with conn:
+                    for item in batch:
+                        attempts = int(item["attempts"]) + 1
+                        failed = not retryable or attempts >= 5
+                        delay = min(60.0, 2.0 ** min(attempts - 1, 6))
+                        conn.execute(
+                            """
+                            UPDATE supabase_write_queue
+                            SET attempts = ?, next_attempt_at = ?, status = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                attempts,
+                                time.time() + delay if not failed else 0.0,
+                                "failed" if failed else "pending",
+                                item["id"],
+                            ),
+                        )
+            self._supabase_sync_last_error = type(exc).__name__
+            if failed:
+                _LOG.error(
+                    "Background Supabase write for '%s' failed permanently (%s) after %d attempt(s); retained in SQLite outbox.",
+                    first["table_name"], type(exc).__name__, attempts,
+                )
+            else:
+                _LOG.warning(
+                    "Background Supabase write failed for '%s' (%s); retry scheduled in %.1fs (%d/5).",
+                    first["table_name"], type(exc).__name__, delay, attempts,
+                )
+            return False
+
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                conn.executemany(
+                    """
+                    DELETE FROM supabase_write_queue
+                    WHERE id = ? AND table_name = ? AND endpoint = ?
+                      AND method = ? AND prefer_header = ? AND payload = ?
+                    """,
+                    [
+                        (
+                            item["id"], item["table_name"], item["endpoint"],
+                            item["method"], item["prefer_header"], item["payload"],
+                        )
+                        for item in batch
+                    ],
+                )
+        self._supabase_sync_last_success = datetime.now(timezone.utc).isoformat()
+        self._supabase_sync_last_error = None
+        return True
+
+    def _supabase_writer_loop(self) -> None:
+        while True:
+            batch, wait_seconds = self._next_supabase_write_batch()
+            if batch:
+                if batch[0]["table_name"] == "chat_history" and len(batch) < 50:
+                    self._supabase_writer_wakeup.clear()
+                    self._supabase_writer_wakeup.wait(0.02)
+                    newer_batch, _ = self._next_supabase_write_batch()
+                    if len(newer_batch) > len(batch):
+                        batch = newer_batch
+                succeeded = self._submit_supabase_write_batch(batch)
+                if not succeeded and self._supabase_writer_stop.is_set():
+                    return
+                continue
+            if self._supabase_writer_stop.is_set():
+                return
+            if wait_seconds is None:
+                self._supabase_writer_wakeup.wait(1.0)
+            else:
+                self._supabase_writer_wakeup.wait(wait_seconds)
+            self._supabase_writer_wakeup.clear()
+
+    def shutdown_supabase_writer(self, timeout_seconds: float = 3.0) -> bool:
+        writer = self._supabase_writer
+        if writer is None:
+            return True
+        self._supabase_writer_stop.set()
+        self._supabase_writer_wakeup.set()
+        writer.join(max(0.0, timeout_seconds))
+        if writer.is_alive():
+            _LOG.warning(
+                "Supabase writer did not stop within %.1fs; pending work remains durable in SQLite.",
+                timeout_seconds,
+            )
+            return False
+        return True
+
+    def get_sync_diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            pending = self._get_connection().execute(
+                "SELECT COUNT(*) FROM supabase_write_queue WHERE status = 'pending'"
+            ).fetchone()[0]
+            failed = self._get_connection().execute(
+                "SELECT COUNT(*) FROM supabase_write_queue WHERE status = 'failed'"
+            ).fetchone()[0]
+        return {
+            "pending_writes": int(pending),
+            "failed_writes": int(failed),
+            "queue_limit": self._supabase_queue_limit,
+            "last_success_at": self._supabase_sync_last_success,
+            "last_error": self._supabase_sync_last_error,
+        }
+
     @property
     def has_supabase(self) -> bool:
         try:
@@ -892,25 +1315,7 @@ class PersistenceStore:
             "updated_at": now_iso,
         }
 
-        # 1. Supabase attempt
-        if self.can_use_table("tools"):
-            try:
-                url = f"{self.supabase_url}/rest/v1/tools"
-                headers = self.get_headers(include_content_type=True, prefer="resolution=merge-duplicates")
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps([record]).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                status, _ = execute_supabase_request(req, timeout=5)
-                if status in (200, 201):
-                    _LOG.info("Persisted tool '%s' to Supabase.", name)
-            except Exception as exc:
-                self.mark_unavailable_if_404("tools", exc)
-                _LOG.warning("%s; caching locally: %s", format_supabase_error_log("save_tool", "tools", exc), exc)
-
-        # 2. SQLite cache fallback/mirror
+        # SQLite is authoritative for the local runtime; cloud mirroring is queued.
         with self._lock:
             conn = self._get_connection()
             with conn:
@@ -927,28 +1332,15 @@ class PersistenceStore:
                     """,
                     (name, source, capability, record["metadata"], status, now_iso, now_iso),
                 )
+        if self.can_use_table("tools"):
+            self._enqueue_supabase_write(
+                "tools", record, prefer="resolution=merge-duplicates"
+            )
         return record
 
     def update_tool_status(self, name: str, status: str, details: dict[str, Any] | None = None) -> bool:
         """Update tool status (e.g. staged, deployed, quarantined) in Supabase and SQLite."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        if self.can_use_table("tools"):
-            try:
-                encoded_name = urllib.parse.quote(str(name))
-                url = f"{self.supabase_url}/rest/v1/tools?name=eq.{encoded_name}"
-                headers = self.get_headers(include_content_type=True)
-                payload = {"status": status, "updated_at": now_iso}
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers=headers,
-                    method="PATCH",
-                )
-                execute_supabase_request(req, timeout=5)
-            except Exception as exc:
-                self.mark_unavailable_if_404("tools", exc)
-                _LOG.warning("%s; updating local cache: %s", format_supabase_error_log("update_tool_status", "tools", exc), exc)
-
         with self._lock:
             conn = self._get_connection()
             with conn:
@@ -956,12 +1348,20 @@ class PersistenceStore:
                     "UPDATE tools SET status = ?, updated_at = ? WHERE name = ?",
                     (status, now_iso, name),
                 )
+        if self.can_use_table("tools"):
+            encoded_name = urllib.parse.quote(str(name))
+            self._enqueue_supabase_write(
+                "tools",
+                {"status": status, "updated_at": now_iso},
+                endpoint=f"tools?name=eq.{encoded_name}",
+                method="PATCH",
+            )
         return True
 
-    def load_tools(self) -> list[dict[str, Any]]:
+    def load_tools(self, *, use_local_cache: bool = False) -> list[dict[str, Any]]:
         """Fetch all stored tools from Supabase or local SQLite cache."""
         # 1. Attempt Supabase
-        if self.can_use_table("tools"):
+        if not use_local_cache and self.can_use_table("tools"):
             try:
                 url = f"{self.supabase_url}/rest/v1/tools?select=*"
                 headers = self.get_headers()
@@ -1002,7 +1402,7 @@ class PersistenceStore:
                         return data
             except Exception as exc:
                 self.mark_unavailable_if_404("tools", exc)
-                _LOG.warning("%s; using local cache: %s", format_supabase_error_log("load_tools", "tools", exc), exc)
+                log_supabase_fallback_warning(_LOG, "load_tools", "tools", exc, fallback_note="using local cache")
 
         # 2. Local SQLite fallback
         with self._lock:
@@ -1045,25 +1445,7 @@ class PersistenceStore:
             "created_at": now_iso,
         }
 
-        # 1. Supabase attempt
-        if self.can_use_table("chat_history"):
-            try:
-                url = f"{self.supabase_url}/rest/v1/chat_history"
-                headers = self.get_headers(include_content_type=True)
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps([record]).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                status, _ = execute_supabase_request(req, timeout=5)
-                if status in (200, 201):
-                    _LOG.debug("Persisted chat turn %s to Supabase.", turn_id)
-            except Exception as exc:
-                self.mark_unavailable_if_404("chat_history", exc)
-                _LOG.warning("%s; using SQLite fallback: %s", format_supabase_error_log("save_chat_turn", "chat_history", exc), exc)
-
-        # 2. SQLite cache fallback/mirror
+        # Local persistence completes before best-effort remote synchronization.
         with self._lock:
             conn = self._get_connection()
             with conn:
@@ -1074,6 +1456,12 @@ class PersistenceStore:
                     """,
                     (turn_id, session_id, speaker, role, text, now_iso),
                 )
+            if self.can_use_table("chat_history"):
+                self._enqueue_supabase_write(
+                    "chat_history",
+                    record,
+                    prefer="resolution=ignore-duplicates",
+                )
         return record
 
     def load_chat_history(
@@ -1081,6 +1469,8 @@ class PersistenceStore:
         session_id: str | int | None = None,
         limit: int = 30,
         role: str | None = None,
+        *,
+        use_local_cache: bool = False,
     ) -> list[dict[str, Any]]:
         """Load recent chat history ordered chronologically (oldest to newest), optionally filtered by session_id and role."""
         # Backward compatibility for positional callers passing limit as first argument (e.g. store.load_chat_history(30))
@@ -1098,7 +1488,7 @@ class PersistenceStore:
             return []
 
         # 1. Supabase attempt
-        if self.can_use_table("chat_history"):
+        if not use_local_cache and self.can_use_table("chat_history"):
             try:
                 filter_parts = []
                 if session_id:
@@ -1126,11 +1516,30 @@ class PersistenceStore:
                                 "text": r.get("text") or r.get("message") or "",
                                 "created_at": r.get("created_at", ""),
                             })
+                        # Cache the fetched page locally so later history reads are offline-first.
+                        with self._lock:
+                            conn = self._get_connection()
+                            with conn:
+                                conn.executemany(
+                                    """
+                                    INSERT OR IGNORE INTO chat_history
+                                        (id, session_id, speaker, role, text, created_at)
+                                    VALUES (?, ?, ?, ?, ?, ?)
+                                    """,
+                                    [
+                                        (
+                                            row["id"], row["session_id"], row["speaker"],
+                                            row["role"], row["text"], row["created_at"],
+                                        )
+                                        for row in normalized
+                                        if row.get("id")
+                                    ],
+                                )
                         # Reorder chronological (oldest to newest)
                         return sorted(normalized, key=lambda x: str(x.get("created_at", "")))
             except Exception as exc:
                 self.mark_unavailable_if_404("chat_history", exc)
-                _LOG.warning("%s; using local cache: %s", format_supabase_error_log("load_chat_history", "chat_history", exc), exc)
+                log_supabase_fallback_warning(_LOG, "load_chat_history", "chat_history", exc, fallback_note="using local cache")
 
         # 2. SQLite fallback
         with self._lock:
@@ -1206,25 +1615,7 @@ class PersistenceStore:
             "updated_at": now_iso,
         }
 
-        # 1. Supabase attempt
-        if self.can_use_table("long_term_memory"):
-            try:
-                url = f"{self.supabase_url}/rest/v1/long_term_memory"
-                headers = self.get_headers(include_content_type=True, prefer="resolution=merge-duplicates")
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps([record]).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                status, _ = execute_supabase_request(req, timeout=5)
-                if status in (200, 201):
-                    _LOG.info("Persisted memory snapshot to Supabase.")
-            except Exception as exc:
-                self.mark_unavailable_if_404("long_term_memory", exc)
-                _LOG.warning("%s: %s", format_supabase_error_log("save_memory_snapshot", "long_term_memory", exc), exc)
-
-        # 2. SQLite cache fallback/mirror
+        # Keep the local snapshot authoritative; coalesce cloud updates while memory changes.
         with self._lock:
             conn = self._get_connection()
             with conn:
@@ -1237,6 +1628,20 @@ class PersistenceStore:
                         updated_at=excluded.updated_at;
                     """,
                     ("default", payload_str, now_iso),
+                )
+            if self.can_use_table("long_term_memory"):
+                try:
+                    debounce_seconds = float(
+                        os.environ.get("FRIDAY_MEMORY_SYNC_DEBOUNCE_SECONDS", "1.0")
+                    )
+                except ValueError:
+                    debounce_seconds = 1.0
+                self._enqueue_supabase_write(
+                    "long_term_memory",
+                    record,
+                    prefer="resolution=merge-duplicates",
+                    dedupe_key="long_term_memory:default",
+                    delay_seconds=min(30.0, max(0.1, debounce_seconds)),
                 )
         return True
 
@@ -1259,7 +1664,7 @@ class PersistenceStore:
                             return raw_data
             except Exception as exc:
                 self.mark_unavailable_if_404("long_term_memory", exc)
-                _LOG.warning("%s; checking local: %s", format_supabase_error_log("load_memory_snapshot", "long_term_memory", exc), exc)
+                log_supabase_fallback_warning(_LOG, "load_memory_snapshot", "long_term_memory", exc, fallback_note="checking local")
 
         # 2. SQLite fallback
         with self._lock:
@@ -1292,34 +1697,20 @@ class PersistenceStore:
         created_at = str(exp.get("created_at") or datetime.now(timezone.utc).isoformat())
         updated_at = str(exp.get("updated_at") or datetime.now(timezone.utc).isoformat())
 
-        # 1. Supabase attempt
-        if self.can_use_table("experiences"):
-            try:
-                url = f"{self.supabase_url}/rest/v1/experiences"
-                headers = self.get_headers(include_content_type=True, prefer="resolution=merge-duplicates")
-                body = {
-                    "experience_id": exp_id,
-                    "domain": domain,
-                    "problem_signature": sig,
-                    "context_summary": context_summary,
-                    "action_taken": action_taken,
-                    "outcome": outcome,
-                    "lesson_learned": lesson_learned,
-                    "confidence": confidence,
-                    "repeat_count": repeat_count,
-                    "metadata": meta,
-                    "created_at": created_at,
-                    "updated_at": updated_at,
-                }
-                req = urllib.request.Request(
-                    url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
-                )
-                status, _ = execute_supabase_request(req, timeout=5)
-            except Exception as exc:
-                self.mark_unavailable_if_404("experiences", exc)
-                _LOG.debug("%s: %s", format_supabase_error_log("save_experience", "experiences", exc), exc)
-
-        # 2. SQLite local store
+        body = {
+            "experience_id": exp_id,
+            "domain": domain,
+            "problem_signature": sig,
+            "context_summary": context_summary,
+            "action_taken": action_taken,
+            "outcome": outcome,
+            "lesson_learned": lesson_learned,
+            "confidence": confidence,
+            "repeat_count": repeat_count,
+            "metadata": meta,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
         with self._lock:
             conn = self._get_connection()
             with conn:
@@ -1344,7 +1735,11 @@ class PersistenceStore:
                         repeat_count, meta, created_at, updated_at,
                     ),
                 )
-            return True
+        if self.can_use_table("experiences"):
+            self._enqueue_supabase_write(
+                "experiences", body, prefer="resolution=merge-duplicates"
+            )
+        return True
 
     def load_experiences(
         self, domain: str | None = None, limit: int = 100
@@ -1377,7 +1772,7 @@ class PersistenceStore:
                         return results
             except Exception as exc:
                 self.mark_unavailable_if_404("experiences", exc)
-                _LOG.warning("%s; using local cache: %s", format_supabase_error_log("load_experiences", "experiences", exc), exc)
+                log_supabase_fallback_warning(_LOG, "load_experiences", "experiences", exc, fallback_note="using local cache")
 
         # 2. SQLite fallback
         with self._lock:
@@ -1451,21 +1846,6 @@ class PersistenceStore:
             "created_at": now_iso,
         }
 
-        if self.can_use_table("system_adaptations"):
-            try:
-                url = f"{self.supabase_url}/rest/v1/system_adaptations"
-                headers = self.get_headers(include_content_type=True, prefer="resolution=merge-duplicates")
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps([rec]).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                execute_supabase_request(req, timeout=5)
-            except Exception as exc:
-                self.mark_unavailable_if_404("system_adaptations", exc)
-                _LOG.debug("%s: %s", format_supabase_error_log("save_adaptation", "system_adaptations", exc), exc)
-
         with self._lock:
             conn = self._get_connection()
             with conn:
@@ -1480,6 +1860,13 @@ class PersistenceStore:
                         status=excluded.status;
                     """,
                     (version, rec["config_json"], rec["metrics_json"], rationale, status, now_iso),
+                )
+            if self.can_use_table("system_adaptations"):
+                self._enqueue_supabase_write(
+                    "system_adaptations",
+                    rec,
+                    prefer="resolution=merge-duplicates",
+                    dedupe_key=f"system_adaptations:{version}",
                 )
         return rec
 
@@ -2452,19 +2839,12 @@ class PersistenceStore:
             saved = dict(cur.fetchone())
 
         if self.can_use_table("master_rules"):
-            try:
-                url = f"{self.supabase_url}/rest/v1/master_rules"
-                headers = self.get_headers(include_content_type=True, prefer="resolution=merge-duplicates")
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps([saved]).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                execute_supabase_request(req, timeout=5)
-            except Exception as exc:
-                self.mark_unavailable_if_404("master_rules", exc)
-                _LOG.debug("Supabase upsert_master_rule skipped: %s", exc)
+            self._enqueue_supabase_write(
+                "master_rules",
+                saved,
+                prefer="resolution=merge-duplicates",
+                dedupe_key=f"master_rules:{norm_key}",
+            )
 
         return saved
 
@@ -3140,6 +3520,19 @@ class PersistenceStore:
             ids = [r["agent_id"] for r in cur.fetchall()]
         return [r for aid in ids if (r := self.get_agent_record(aid, tenant_id=tenant_id)) is not None]
 
+    def transition_agent(self, record, status):
+        """Only transition the reviewed version and state."""
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                changed = conn.execute("""UPDATE ai_agents SET status=?,updated_at=?
+                    WHERE agent_id=? AND tenant_id=? AND version=? AND status=?""",
+                    (status,datetime.now(timezone.utc).isoformat(),record["agent_id"],record["tenant_id"],
+                     record["version"],record["status"])).rowcount
+            if changed != 1:
+                return None
+            return self.get_agent_record(record["agent_id"],record["tenant_id"])
+
     def update_agent_status(self, agent_id: str, status: str, tenant_id: str | None = None) -> dict[str, Any] | None:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
@@ -3368,6 +3761,32 @@ class PersistenceStore:
                 )
             cur = conn.execute("SELECT * FROM agent_runs WHERE run_id = ?", (rid,))
             return dict(cur.fetchone())
+
+    def consume_agent_approval(self, approval_id, agent_id, tenant_id, payload):
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                return conn.execute("""UPDATE agent_approvals SET status='USED'
+                    WHERE approval_id=? AND agent_id=? AND tenant_id=?
+                    AND status='APPROVED' AND payload_json=?""",
+                    (approval_id, agent_id, tenant_id, json.dumps(payload, default=str))).rowcount == 1
+
+    def agent_operations(self, tenant_id: str):
+        """One dashboard snapshot. No task inputs, outputs, approval payloads or secrets."""
+        if not tenant_id.strip():
+            raise ValueError("Tenant required")
+        with self._lock:
+            conn = self._get_connection()
+            conn.row_factory = sqlite3.Row
+            def rows(sql):
+                return [dict(row) for row in conn.execute(sql, (tenant_id,))]
+            runs = rows("""SELECT agent_id,status,tokens_used,estimated_cost_usd,started_at
+                FROM agent_runs WHERE tenant_id=? ORDER BY started_at DESC,rowid DESC LIMIT 100""")
+            pending = rows("""SELECT agent_id,COUNT(*) AS n FROM agent_approvals
+                WHERE tenant_id=? AND status='PENDING' GROUP BY agent_id""")
+            counts = rows("""SELECT agent_id,status,COUNT(*) AS n FROM agent_tasks
+                WHERE tenant_id=? GROUP BY agent_id,status""")
+            return runs, {r["agent_id"]:r["n"] for r in pending}, counts
 
     def list_agent_runs(self, agent_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         lim = max(1, min(int(limit), 200))

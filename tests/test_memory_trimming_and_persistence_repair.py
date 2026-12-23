@@ -182,15 +182,13 @@ def test_batch_memory_sync_consolidates_remote_snapshots():
         save_memory(mem)
         save_memory(mem)
         save_memory(mem)
-        assert len(remote_saves) == 3
+        assert len(remote_saves) == 1, "Unchanged memory must not trigger another snapshot"
         remote_saves.clear()
 
         with batch_memory_sync():
-            save_memory(mem)
-            save_memory(mem)
-            save_memory(mem)
-            save_memory(mem)
-            save_memory(mem)
+            for index in range(5):
+                mem["notes"][str(index)] = {"value": index}
+                save_memory(mem)
             assert len(remote_saves) == 0, "Intermediate saves must not trigger remote push"
 
         assert len(remote_saves) == 1, "Exactly one remote snapshot should be pushed at context exit"

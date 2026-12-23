@@ -230,6 +230,7 @@ def test_first_deployment_missing_backups_and_restore_latest(tmp_path: Path):
 
     # Container A backs up to bucket
     mgr_a = _make_mgr(ws_a, audit_a, bucket)
+    assert mgr_a.restore_from_supabase().restore_status == "FIRST_DEPLOY_CLEAN"
     assert mgr_a.run_backup_now(reason="test_initial") is True
     assert BACKUP_LATEST_OBJECT in bucket.objects
 
@@ -270,6 +271,7 @@ def test_corrupted_latest_fallback_both_corrupted_network_error_and_upload_guard
     mgr = _make_mgr(ws, audit, bucket)
 
     # First backup -> backup_latest.zip
+    assert mgr.restore_from_supabase().restore_status == "FIRST_DEPLOY_CLEAN"
     assert mgr.run_backup_now(reason="b1") is True
     # Modify data slightly -> second backup moves b1 into backup_previous.zip and b2 into backup_latest.zip
     (ws / "config" / "holo_ui.json").write_text('{"theme":"cyan"}', encoding="utf-8")
@@ -310,6 +312,7 @@ def test_corrupted_latest_fallback_both_corrupted_network_error_and_upload_guard
     _seed_workspace(tmp_path / "ws_retry", tmp_path / "ext_retry" / "audit_log.jsonl")
     bucket2 = InMemoryPrivateBucket()
     mgr_retry = _make_mgr(tmp_path / "ws_retry", tmp_path / "ext_retry" / "audit_log.jsonl", bucket2)
+    assert mgr_retry.restore_from_supabase().restore_status == "FIRST_DEPLOY_CLEAN"
     assert mgr_retry.run_backup_now(reason="seed") is True
     seed_latest = bucket2.objects[BACKUP_LATEST_OBJECT]
     bucket2.fail_uploads = 5  # fail all retries on new upload (after promotion attempt)
@@ -378,6 +381,7 @@ def test_concurrency_instant_triggers_and_graceful_shutdown(tmp_path: Path):
     mgr = _make_mgr(ws, audit, bucket)
 
     # Scenario 19: Concurrent backup invocations serialize cleanly under lock
+    assert mgr.restore_from_supabase().restore_status == "FIRST_DEPLOY_CLEAN"
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda i: mgr.run_backup_now(reason=f"concurrent_{i}"), range(4)))
     assert all(results)
@@ -447,6 +451,7 @@ def test_local_newer_storage_preserved_and_corrupt_local_restored(tmp_path: Path
     bucket = InMemoryPrivateBucket()
     mgr = _make_mgr(ws, audit, bucket)
 
+    assert mgr.restore_from_supabase().restore_status == "FIRST_DEPLOY_CLEAN"
     assert mgr.run_backup_now(reason="initial_cloud") is True
 
     # Add newer rule locally and ensure mtime is clearly newer (+10s) than cloud manifest
@@ -553,6 +558,7 @@ def test_backup_and_restore_includes_audit_key_and_checkpoint_safely(tmp_path: P
 
     bucket = InMemoryPrivateBucket()
     mgr = _make_mgr(ws, audit_file, bucket)
+    assert mgr.restore_from_supabase().restore_status == "FIRST_DEPLOY_CLEAN"
     enc_bytes, manifest = mgr.build_encrypted_archive()
     archived_paths = {f["path"] for f in manifest["files"]}
     assert {
@@ -636,6 +642,30 @@ def test_periodic_backup_interval_default_env_override_and_startup_log(
     asyncio.run(_check_env_override_log())
     assert mgr.periodic_interval_seconds == 1800.0
     assert any("every 30m / 1800s" in rec.message for rec in caplog.records)
+
+
+def test_unverified_restore_state_cannot_upload_or_schedule_periodic_backup(tmp_path: Path, caplog):
+    import logging
+
+    ws = tmp_path / "ws_unverified"
+    audit = tmp_path / "ext_unverified" / "audit_log.jsonl"
+    _seed_workspace(ws, audit)
+    bucket = InMemoryPrivateBucket()
+    mgr = _make_mgr(ws, audit, bucket)
+
+    assert mgr.run_backup_now(reason="before_restore") is False
+    assert bucket.upload_calls == []
+
+    async def _check_blocked_loop():
+        with caplog.at_level(logging.WARNING, logger="friday.backup"):
+            task = asyncio.create_task(mgr.periodic_loop(interval_seconds=3600))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(_check_blocked_loop())
+    assert any("idle" in rec.message and "uploads remain blocked" in rec.message for rec in caplog.records)
+    assert bucket.upload_calls == []
 
 
 def test_memory_audit_key_backup_heal_and_succession_heartbeat_no_backup_spam(

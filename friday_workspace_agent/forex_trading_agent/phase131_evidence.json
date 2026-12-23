@@ -1,0 +1,150 @@
+{
+  "date": "2026-12-16",
+  "initial_clock_offsets_s": [
+    0.553947,
+    0.61313,
+    0.5614416
+  ],
+  "samples": [
+    {
+      "symbol": "GOLD",
+      "time": 1797410632,
+      "time_msc": 1797410632404,
+      "read_utc": "2026-12-16T06:43:53.268434+00:00",
+      "raw_delta": 7199.136,
+      "terminal_sec": 1797410632
+    },
+    {
+      "symbol": "EURUSD",
+      "time": 1797410628,
+      "time_msc": 1797410628355,
+      "read_utc": "2026-12-16T06:43:53.270740+00:00",
+      "raw_delta": 7195.084,
+      "terminal_sec": 1797410628
+    },
+    {
+      "symbol": "USDJPY",
+      "time": 1797410626,
+      "time_msc": 1797410626188,
+      "read_utc": "2026-12-16T06:43:53.273639+00:00",
+      "raw_delta": 7192.914,
+      "terminal_sec": 1797410626
+    },
+    {
+      "symbol": "EURJPY",
+      "time": 1797410625,
+      "time_msc": 1797410625413,
+      "read_utc": "2026-12-16T06:43:53.277412+00:00",
+      "raw_delta": 7192.136,
+      "terminal_sec": 1797410625
+    },
+    {
+      "symbol": "GOLD",
+      "time": 1797410635,
+      "time_msc": 1797410635938,
+      "read_utc": "2026-12-16T06:43:56.282963+00:00",
+      "raw_delta": 7199.655,
+      "terminal_sec": 1797410635
+    },
+    {
+      "symbol": "EURUSD",
+      "time": 1797410636,
+      "time_msc": 1797410636145,
+      "read_utc": "2026-12-16T06:43:56.286692+00:00",
+      "raw_delta": 7199.858,
+      "terminal_sec": 1797410636
+    },
+    {
+      "symbol": "USDJPY",
+      "time": 1797410626,
+      "time_msc": 1797410626188,
+      "read_utc": "2026-12-16T06:43:56.288135+00:00",
+      "raw_delta": 7189.9,
+      "terminal_sec": 1797410626
+    },
+    {
+      "symbol": "EURJPY",
+      "time": 1797410636,
+      "time_msc": 1797410636260,
+      "read_utc": "2026-12-16T06:43:56.289500+00:00",
+      "raw_delta": 7199.97,
+      "terminal_sec": 1797410636
+    },
+    {
+      "symbol": "GOLD",
+      "time": 1797410639,
+      "time_msc": 1797410639339,
+      "read_utc": "2026-12-16T06:43:59.293205+00:00",
+      "raw_delta": 7200.046,
+      "terminal_sec": 1797410639
+    },
+    {
+      "symbol": "EURUSD",
+      "time": 1797410637,
+      "time_msc": 1797410637190,
+      "read_utc": "2026-12-16T06:43:59.296178+00:00",
+      "raw_delta": 7197.894,
+      "terminal_sec": 1797410637
+    },
+    {
+      "symbol": "USDJPY",
+      "time": 1797410637,
+      "time_msc": 1797410637189,
+      "read_utc": "2026-12-16T06:43:59.298761+00:00",
+      "raw_delta": 7197.89,
+      "terminal_sec": 1797410637
+    },
+    {
+      "symbol": "EURJPY",
+      "time": 1797410638,
+      "time_msc": 1797410638152,
+      "read_utc": "2026-12-16T06:43:59.300734+00:00",
+      "raw_delta": 7198.851,
+      "terminal_sec": 1797410638
+    },
+    {
+      "symbol": "GOLD",
+      "time": 1797410642,
+      "time_msc": 1797410642138,
+      "read_utc": "2026-12-16T06:44:02.304201+00:00",
+      "raw_delta": 7199.834,
+      "terminal_sec": 1797410642
+    },
+    {
+      "symbol": "EURUSD",
+      "time": 1797410641,
+      "time_msc": 1797410641550,
+      "read_utc": "2026-12-16T06:44:02.306529+00:00",
+      "raw_delta": 7199.243,
+      "terminal_sec": 1797410641
+    },
+    {
+      "symbol": "USDJPY",
+      "time": 1797410641,
+      "time_msc": 1797410641362,
+      "read_utc": "2026-12-16T06:44:02.310948+00:00",
+      "raw_delta": 7199.051,
+      "terminal_sec": 1797410641
+    },
+    {
+      "symbol": "EURJPY",
+      "time": 1797410642,
+      "time_msc": 1797410642249,
+      "read_utc": "2026-12-16T06:44:02.316592+00:00",
+      "raw_delta": 7199.932,
+      "terminal_sec": 1797410642
+    }
+  ],
+  "worker": {
+    "from_utc": "07:11:00.792679",
+    "through_utc": "07:11:18.091515",
+    "symbols": 11,
+    "tick_rows_in_temporary_capture": 299,
+    "normalized": 0,
+    "candidate_seconds": 7200,
+    "max_clock_error_seconds": 0.6828091,
+    "reason": "clock_unsynchronized",
+    "algo": false,
+    "exit_code": 0
+  }
+}

@@ -32,7 +32,8 @@ class ProactiveDaemon:
         if self._running:
             return
         self._running = True
-        self._task = asyncio.create_task(self._run_loop(), name="friday-proactive-daemon")
+        from app.runtime_support import supervise
+        self._task = asyncio.create_task(supervise(self, self._run_loop), name="friday-proactive-daemon")
         _LOG.info("Proactive daemon started with check interval %.1fs.", self.check_interval)
 
     async def stop(self) -> None:
@@ -51,9 +52,10 @@ class ProactiveDaemon:
     async def _run_loop(self) -> None:
         while self._running:
             try:
-                await self.check_failed_tasks()
-                await self.check_critical_sensors()
-                await self.check_personal_proactive_triggers()
+                from app.runtime_support import run_step
+                await run_step(self, "failed_tasks", self.check_failed_tasks)
+                await run_step(self, "sensors", self.check_critical_sensors)
+                await run_step(self, "personal", self.check_personal_proactive_triggers)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

@@ -80,6 +80,18 @@ class InvalidPatchStateError(PatchEngineError):
     pass
 
 
+from . import review
+
+
+def serialized(operation):
+    from functools import wraps
+    @wraps(operation)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return operation(self, *args, **kwargs)
+    return locked
+
+
 class PatchEngine:
     """Manages the full lifecycle of self-coding proposals, validations, backups, and deployments."""
 
@@ -135,12 +147,18 @@ class PatchEngine:
             if temp_file.exists():
                 temp_file.unlink(missing_ok=True)
 
+    def _target(self, rel):
+        target = path_guard.safe_join(self.workspace_root, rel)
+        if target != self.workspace_root / rel:
+            raise PatchEngineError("Workspace aliases are not patch targets.")
+        return target
+
     def classify_file(self, relative_path: str) -> FileCategory:
         """Classifies a relative path into Category A (Immutable), Category C (Secrets), or Category B (Extensible)."""
         clean_rel = relative_path.replace("\\", "/").strip().lstrip("/")
 
         # Check Category A (Immutable Core Security)
-        if clean_rel in _CATEGORY_A_RELATIVE_PATHS:
+        if clean_rel.casefold() in _CATEGORY_A_RELATIVE_PATHS:
             return FileCategory.CATEGORY_A
 
         # Check Category C (Config, Environment, Secrets, DBs)
@@ -159,8 +177,11 @@ class PatchEngine:
         ):
             return FileCategory.CATEGORY_C
 
+        if review.protected(clean_rel):
+            return FileCategory.CATEGORY_A
+
         try:
-            resolved = path_guard.safe_join(self.workspace_root, clean_rel)
+            resolved = self._target(clean_rel)
             # Use path_guard's secret root checker
             reason = path_guard.protected_reason(resolved, write=False)
             if reason and "credential" in reason.lower():
@@ -206,6 +227,8 @@ class PatchEngine:
         for f in sorted_files:
             hasher.update(f["path"].encode("utf-8"))
             hasher.update(b"\x00")
+            hasher.update((f.get("original_hash") or "absent").encode("ascii"))
+            hasher.update(b"\x00")
             hasher.update(f["proposed_content"].encode("utf-8"))
             hasher.update(b"\x00")
         return hasher.hexdigest()
@@ -215,9 +238,12 @@ class PatchEngine:
         patch_id = f"patch_{secrets.token_hex(8)}"
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        names = [f.path.casefold().replace("/", "__") for f in proposal.files]
+        if len(names) != len(set(names)) or "manifest.json" in names:
+            raise PatchEngineError("Ambiguous patch destinations.")
         patch_files_data = []
         for f in proposal.files:
-            target_path = path_guard.safe_join(self.workspace_root, f.path)
+            target_path = self._target(f.path)
             # Recheck symlinks
             if os.path.islink(target_path):
                 raise ValueError(f"Symlinks are prohibited: {f.path}")
@@ -307,7 +333,7 @@ class PatchEngine:
 
             # 2. Path Traversal & Symlink Check
             try:
-                target_path = path_guard.safe_join(self.workspace_root, rel_path)
+                target_path = self._target(rel_path)
                 if os.path.islink(target_path):
                     errors.append(f"REJECTED: Target path '{rel_path}' is a symlink.")
             except Exception as exc:
@@ -362,6 +388,15 @@ class PatchEngine:
                 error_detail=syntax_err,
             ))
 
+        if not errors:
+            try:
+                count = review.preview(record["files"])
+                warnings.append(f"Isolated preview compiled {count} Python files. Review behavior separately.")
+                for item in record["files"]:
+                    _, issues = review.inspect_source(item["path"], item["proposed_content"])
+                    warnings.extend(item["path"] + " · " + issue for issue in issues)
+            except Exception:
+                errors.append("Isolated candidate validation failed.")
         is_valid = len(errors) == 0 and ast_syntax_clean and secret_leakage_clean and category_a_clean and category_c_clean
 
         res = PatchValidationResult(
@@ -387,6 +422,7 @@ class PatchEngine:
         validation = self.validate_patch(patch_id)
         return validation.file_diffs
 
+    @serialized
     def approve_patch(
         self,
         patch_id: str,
@@ -413,6 +449,8 @@ class PatchEngine:
 
         # Verify Content Hash
         current_content_hash = record["content_hash"]
+        if current_content_hash != self.calculate_content_hash(record["files"]):
+            raise PatchEngineError("Patch changed. Generate a new preview.")
         if expected_content_hash and expected_content_hash != current_content_hash:
             raise PatchEngineError("Content hash mismatch: patch content changed since approval request.")
 
@@ -431,6 +469,7 @@ class PatchEngine:
         _LOG.info("Patch %s successfully approved by %s.", patch_id, approver_id)
         return self._format_status_response(record)
 
+    @serialized
     def apply_patch(self, patch_id: str, master_passphrase: str) -> PatchStatusResponse:
         """Atomically deploys an approved patch to the repository with backup snapshotting."""
         with self._lock:
@@ -445,6 +484,8 @@ class PatchEngine:
         if not access_control.verify_master_passphrase(master_passphrase):
             raise PermissionError("Master Passphrase verification failed. Patch application denied.")
 
+        if record["content_hash"] != self.calculate_content_hash(record["files"]):
+            raise PatchEngineError("Approved content changed.")
         # Concurrency & Pre-Flight Check: Verify all target files on disk
         for pf in record["files"]:
             rel_path = pf["path"]
@@ -455,14 +496,14 @@ class PatchEngine:
             if cat == FileCategory.CATEGORY_C:
                 raise CategoryViolationError(f"Category C modification attempt blocked: {rel_path}")
 
-            target_path = path_guard.safe_join(self.workspace_root, rel_path)
+            target_path = self._target(rel_path)
             if os.path.islink(target_path):
                 raise PatchEngineError(f"Target path is a symlink: {rel_path}")
 
             # Concurrency check against expected original hash
             current_hash = self.calculate_file_hash(target_path)
             expected_hash = pf.get("original_hash")
-            if expected_hash is not None and current_hash != expected_hash:
+            if current_hash != expected_hash:
                 raise ConcurrencyConflictError(
                     f"File '{rel_path}' was modified on disk after proposal was formed. Application aborted."
                 )
@@ -486,11 +527,13 @@ class PatchEngine:
 
         for pf in record["files"]:
             rel_path = pf["path"]
-            target_path = path_guard.safe_join(self.workspace_root, rel_path)
+            target_path = self._target(rel_path)
             safe_bname = rel_path.replace("/", "__").replace("\\", "__")
             if target_path.is_file():
                 dest_backup = backup_dir / safe_bname
                 shutil.copy2(target_path, dest_backup)
+                if self.calculate_file_hash(dest_backup) != pf["original_hash"]:
+                    raise ConcurrencyConflictError("Backup differs from reviewed source.")
                 backup_manifest["files"][rel_path] = {
                     "backup_file": safe_bname,
                     "sha256": self.calculate_file_hash(target_path),
@@ -507,12 +550,12 @@ class PatchEngine:
             for pf in record["files"]:
                 rel_path = pf["path"]
                 content = pf["proposed_content"]
-                target_path = path_guard.safe_join(self.workspace_root, rel_path)
+                target_path = self._target(rel_path)
                 target_path.parent.mkdir(parents=True, exist_ok=True)
 
                 temp_file = target_path.with_name(f"{target_path.name}.{secrets.token_hex(6)}.tmp")
                 try:
-                    with open(temp_file, "w", encoding="utf-8") as f:
+                    with open(temp_file, "w", encoding="utf-8", newline="") as f:
                         f.write(content)
                         f.flush()
                         os.fsync(f.fileno())
@@ -523,8 +566,12 @@ class PatchEngine:
                         except Exception:
                             pass
 
+                    if self.calculate_file_hash(target_path) != pf["original_hash"]:
+                        raise ConcurrencyConflictError("Target changed during application.")
                     os.replace(temp_file, target_path)
                     written_paths.append(target_path)
+                    if target_path.read_bytes() != content.encode("utf-8"):
+                        raise PatchEngineError("Read-back verification failed.")
                 finally:
                     if temp_file.exists():
                         temp_file.unlink(missing_ok=True)
@@ -533,18 +580,19 @@ class PatchEngine:
             _LOG.error("Failed mid-application of patch %s. Initiating emergency roll-forward recovery: %s", patch_id, apply_exc)
             # Revert any files written so far from backup
             for rel_path, meta in backup_manifest["files"].items():
-                target_p = path_guard.safe_join(self.workspace_root, rel_path)
+                target_p = self._target(rel_path)
                 backup_p = backup_dir / meta["backup_file"]
-                if backup_p.is_file():
+                if target_p in written_paths and backup_p.is_file():
                     shutil.copy2(backup_p, target_p)
             for new_rel in backup_manifest["new_files"]:
-                target_p = path_guard.safe_join(self.workspace_root, new_rel)
-                if target_p.exists():
+                target_p = self._target(new_rel)
+                if target_p in written_paths and target_p.exists():
                     target_p.unlink(missing_ok=True)
             raise PatchEngineError(f"Patch application failed and was rolled back: {apply_exc}") from apply_exc
 
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
+            record["exact_bytes"] = True
             record["status"] = PatchStatus.APPLIED.value
             record["applied_at"] = now_iso
             record["updated_at"] = now_iso
@@ -555,6 +603,7 @@ class PatchEngine:
         _LOG.info("Patch %s successfully applied to repository.", patch_id)
         return self._format_status_response(record)
 
+    @serialized
     def rollback_patch(
         self,
         patch_id: str,
@@ -587,19 +636,22 @@ class PatchEngine:
         if not force:
             for pf in record.get("files", []):
                 rel_p = pf["path"]
-                tgt_p = path_guard.safe_join(self.workspace_root, rel_p)
+                tgt_p = self._target(rel_p)
+                if not tgt_p.is_file():
+                    raise ConcurrencyConflictError("Applied file no longer exists.")
                 if tgt_p.is_file():
                     try:
                         cur_text = tgt_p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
                         applied_text = str(pf["proposed_content"]).replace("\r\n", "\n")
-                        if cur_text != applied_text:
+                        if (cur_text != applied_text or
+                                (record.get("exact_bytes") and tgt_p.read_bytes() != pf["proposed_content"].encode("utf-8"))):
                             raise ConcurrencyConflictError(
                                 f"File '{rel_p}' has been modified since patch application. Rollback aborted to prevent overwriting user changes."
                             )
                     except ConcurrencyConflictError:
                         raise
                     except Exception as read_exc:
-                        _LOG.warning("Could not read '%s' for pre-rollback verification: %s", rel_p, read_exc)
+                        raise ConcurrencyConflictError("Unable to verify rollback target.") from read_exc
 
         backup_dir = self.backup_root / backup_id
         manifest_file = backup_dir / "manifest.json"
@@ -609,9 +661,23 @@ class PatchEngine:
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         restored_files: list[str] = []
 
+        expected = {f["path"]: f["original_hash"] for f in record["files"]}
+        if (manifest.get("patch_id") != patch_id or
+                set(manifest["new_files"]) != {p for p,h in expected.items() if h is None} or
+                set(manifest["files"]) != {p for p,h in expected.items() if h is not None}):
+            raise PatchEngineError("Backup manifest mismatch.")
+        for rel_path, meta in manifest["files"].items():
+            name = rel_path.replace("/", "__")
+            if meta["backup_file"] != name or self.calculate_file_hash(backup_dir/name) != expected[rel_path]:
+                raise PatchEngineError("Backup integrity check failed.")
+        for rel in expected:
+            self._target(rel)
+            if review.protected(rel) or self.classify_file(rel) != FileCategory.CATEGORY_B:
+                raise CategoryViolationError("Protected rollback target.")
+
         # Restore modified files from backup
         for rel_path, meta in manifest.get("files", {}).items():
-            target_path = path_guard.safe_join(self.workspace_root, rel_path)
+            target_path = self._target(rel_path)
             src_backup = backup_dir / meta["backup_file"]
             if not src_backup.is_file():
                 raise PatchEngineError(f"Missing backup file for '{rel_path}' in {backup_dir}")
@@ -628,11 +694,13 @@ class PatchEngine:
 
         # Remove files that were newly created by the patch
         for new_rel in manifest.get("new_files", []):
-            target_path = path_guard.safe_join(self.workspace_root, new_rel)
+            target_path = self._target(new_rel)
             if target_path.exists():
                 target_path.unlink(missing_ok=True)
                 restored_files.append(f"{new_rel} (deleted)")
 
+        if any(self.calculate_file_hash(self._target(p)) != h for p,h in expected.items()):
+            raise PatchEngineError("Rollback could not be verified.")
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             record["status"] = PatchStatus.ROLLED_BACK.value

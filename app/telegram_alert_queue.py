@@ -144,7 +144,15 @@ class TelegramAlertQueueWorker:
             retry_count = alert.get("retry_count", 0)
 
             try:
-                await self.bot_sender(chat_id, message)
+                key = alert.get("idempotency_key") or ""
+                if key.startswith("followup/"):
+                    from app.access_control import get_configured_telegram_owner_id
+                    _, owner, destination, mid = key.split("/")
+                    if int(owner) != get_configured_telegram_owner_id() or int(destination) != chat_id:
+                        raise ValueError("Follow-up recipient changed")
+                    await self.bot_sender(chat_id, message, reply_to=int(mid))
+                else:
+                    await self.bot_sender(chat_id, message)
                 self.store.mark_alert_delivered(alert_id)
                 _LOG.info(
                     "Durable alert %s successfully delivered to chat_id=%s (priority=%d, retry=%d).",

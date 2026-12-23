@@ -119,6 +119,8 @@ def test_lifecycle_versioning_rollback_and_duplication(tmp_path: Path):
     assert v3["config"]["instructions"] != "v2 specialized instructions"
 
     # Pause / Resume / Disable / Archive / Duplicate
+    assert v2["status"] == v3["status"] == "AWAITING_APPROVAL"
+    factory.approve_and_deploy(aid)
     paused = factory.set_lifecycle_state(aid, "pause")
     assert paused["status"] == "PAUSED"
     resumed = factory.set_lifecycle_state(aid, "resume")
@@ -512,7 +514,9 @@ def test_protected_fastapi_router_e2e(tmp_path: Path):
                 json={"tenant_id": "master_default", "task_prompt": "Summarize today deadlines"},
             )
             assert r_run.status_code == 200
-            assert r_run.json()["status"] == "COMPLETED"
+            # No responder is bound to the default test runtime. Never report fabricated work.
+            assert r_run.json()["status"] == "BLOCKED"
+            assert "No text responder" in r_run.json()["message"]
 
             r_sum = await client.get("/api/agents/monitoring/summary", headers=master_headers)
             assert r_sum.status_code == 200

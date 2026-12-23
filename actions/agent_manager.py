@@ -110,8 +110,12 @@ def agent_manager(
         if not agent_id:
             return "Please provide agent_id."
 
+        reviewed = factory.store.get_agent_record(agent_id, tenant_id)
+        if not reviewed:
+            return "No matching agent."
         def _do_approve() -> str:
-            deployed = factory.approve_and_deploy(agent_id, tenant_id=tenant_id, approved_by="MASTER")
+            deployed = factory.approve_and_deploy(agent_id, tenant_id=tenant_id, approved_by="MASTER",
+                                                   expected_version=reviewed["version"])
             return f"Agent '{deployed['name']}' ({deployed['agent_id']}) is now ACTIVE."
 
         return _execute_or_confirm(
@@ -308,6 +312,10 @@ def agent_manager(
         row = factory.store.add_agent_knowledge(agent_id, tenant_id, title, text)
         return f"Added scoped knowledge '{row['title']}' ({row['knowledge_id']}) to agent '{agent_id}'."
 
+    if action == "team_report":
+        return json.dumps(runtime.team_report(tenant_id, str(p.get("source_agent_id") or ""),
+            str(p.get("target_agent_id") or ""), str(p.get("content") or "")), ensure_ascii=False)
+
     if action == "monitoring_summary":
         return json.dumps(runtime.get_monitoring_summary(tenant_id=tenant_id), ensure_ascii=False, indent=2)
 
@@ -331,13 +339,15 @@ TOOL = {
                     "list_templates | create_from_template | create_from_prompt | approve_agent | "
                     "list_agents | inspect_agent | pause | resume | disable | archive | "
                     "register_credential | browser_task | browser_login | run_task | delegate_task | "
-                    "list_approvals | resolve_approval | add_memory | add_knowledge | monitoring_summary"
+                    "list_approvals | resolve_approval | add_memory | add_knowledge | monitoring_summary | team_report (deduplicate and number supplied content with source_agent_id and target_agent_id)"
                 ),
             },
             "template_id": {"type": "STRING", "description": "Template ID for create_from_template."},
             "name": {"type": "STRING", "description": "Display name for the new agent."},
             "prompt": {"type": "STRING", "description": "Natural language description, task prompt, or instruction."},
             "agent_id": {"type": "STRING", "description": "Target agent ID."},
+            "source_agent_id": {"type": "STRING", "description": "Document processor ID for team_report."},
+            "target_agent_id": {"type": "STRING", "description": "Reporting agent ID for team_report."},
             "cred_id": {"type": "STRING", "description": "Encrypted credential ID from vault."},
             "provider": {"type": "STRING", "description": "Provider/site name for register_credential (e.g. 'university_lms')."},
             "site_url": {"type": "STRING", "description": "Authorized website URL."},

@@ -383,6 +383,21 @@ def create_task(
 
 
 @router.get(
+    "/tasks",
+    response_model=list[TaskResponse],
+    summary="List network assessment tasks",
+)
+def list_tasks_endpoint(
+    status_filter: TaskStatus | None = Query(default=None, alias="status"),
+    agent_id: str | None = Query(default=None),
+    _auth: None = Depends(require_owner_token),
+    task_mgr: TaskManager = Depends(get_task_manager),
+) -> list[TaskResponse]:
+    """List persisted network security lab tasks with optional status or agent filter."""
+    return task_mgr.list_tasks(status=status_filter, agent_id=agent_id)
+
+
+@router.get(
     "/tasks/{task_id}",
     response_model=TaskResponse,
     summary="Get status and details of a specific task",

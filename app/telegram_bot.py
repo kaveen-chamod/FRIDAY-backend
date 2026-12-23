@@ -462,14 +462,34 @@ class TelegramBotService:
             identity_token = access_control.enter_telegram_identity_context(identity)
 
             try:
-                response = await self.agent.chat_text(message.text, session)
+                from app.private_memory import telegram as memory_reply
+                response = await memory_reply(message,identity,chat_id,message.text)
+                private_turn = response is not None
+                if not private_turn:
+                    from app import followups
+                    track = (access_control.is_verified_telegram_owner(identity) and raw_uid == chat_id
+                             and raw_uid == access_control.get_configured_telegram_owner_id()
+                             and not getattr(message, "forward_origin", None)
+                             and not getattr(message, "via_bot", None)
+                             and not message.text.startswith("/"))
+                    response = None
+                    if track:
+                        response = await asyncio.to_thread(
+                            followups.prepare, raw_uid, chat_id, message.message_id, message.text)
+                    if response is None:
+                        response = await self.agent.chat_text(message.text, session)
+                        if track and isinstance(response, str) and followups.PROMISE.search(response):
+                            response = await asyncio.to_thread(
+                                followups.prepare, raw_uid, chat_id, message.message_id, message.text, response)
             finally:
                 if identity_token is not None:
                     access_control.leave_telegram_identity_context(identity_token)
                     identity_token = None
 
-            response = self._append_pending_confirmation_notice(response, identity)
-            reply_markup = self._build_confirm_markup(identity)
+            reply_markup = None
+            if not private_turn:
+                response = self._append_pending_confirmation_notice(response, identity)
+                reply_markup = self._build_confirm_markup(identity)
 
             reply_kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
 
@@ -1447,15 +1467,21 @@ class TelegramBotService:
             try:
                 from app.telegram_alert_queue import get_alert_queue_worker
                 worker = get_alert_queue_worker()
-                async def _send_bot_message(c_id: int, text: str) -> None:
+                async def _send_bot_message(c_id: int, text: str, *, reply_to=None) -> None:
+                    options = {}
+                    if reply_to is not None:
+                        options.update(reply_to_message_id=reply_to, allow_sending_without_reply=False)
                     await send_telegram_with_retry(
-                        lambda: self.application.bot.send_message(chat_id=c_id, text=text),
+                        lambda: self.application.bot.send_message(chat_id=c_id, text=text, **options),
                         description=f"queue alert delivery to {c_id}",
                         max_attempts=3,
                         logger=_LOG,
                     )
                 worker.set_bot_sender(_send_bot_message)
                 await worker.start()
+                if owner_id:
+                    from app import followups
+                    self._followup_task = asyncio.create_task(followups.run(owner_id, worker))
             except Exception as w_exc:
                 _LOG.warning("Could not initialize alert queue worker: %s", w_exc)
         except Exception as exc:
@@ -1476,6 +1502,11 @@ class TelegramBotService:
 
     async def stop(self) -> None:
         global _ACTIVE_SERVICE
+        task = getattr(self, "_followup_task", None)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._followup_task = None
         try:
             from app.telegram_alert_queue import get_alert_queue_worker
             await get_alert_queue_worker().stop()
